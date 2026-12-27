@@ -27,14 +27,18 @@ def reciprocal_rank(retrieved_doc_ids: list[str], expected_doc_ids: list[str]) -
 
 
 def fact_coverage(text: str, expected_facts: list[str]) -> float:
-    """Word-boundary-aware check for expected facts/thresholds/codes."""
-    cleaned = [f.strip() for f in expected_facts if f.strip()]
+    """Normalized whitespace + boundary-aware check for thresholds, codes, and clauses."""
+    cleaned = [re.sub(r"\s+", " ", f.strip()) for f in expected_facts if f.strip()]
     if not cleaned:
         return 1.0
+    norm_text = re.sub(r"\s+", " ", text)
     hits = 0
     for fact in cleaned:
-        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(fact)}(?![A-Za-z0-9])", re.IGNORECASE)
-        if pattern.search(text):
+        pattern = re.compile(
+            rf"(?<!\d\.)(?<![A-Za-z0-9\-]){re.escape(fact)}(?![A-Za-z0-9\-])(?!\.\d)",
+            re.IGNORECASE,
+        )
+        if pattern.search(norm_text):
             hits += 1
     return hits / len(cleaned)
 
@@ -75,25 +79,41 @@ def rouge_l_f1(prediction: str, reference: str) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
+_DOC_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
+
+
 def extract_citations(answer: str) -> list[str]:
-    """Extract doc IDs from inline citations like [SOP-01], [POL-04], or [SOP-01 | 1.1]."""
-    raw_brackets = re.findall(r"\[([A-Za-z0-9_.\-]+)(?:\s*\|[^\]]*)?\]", answer)
-    return raw_brackets
+    """Extract policy/document IDs from [SOP-01], [SOP-01 | 1.1], or [SOP-01, SOP-02]."""
+    found: list[str] = []
+    for bracket_body in re.findall(r"\[([^\]]+)\]", answer):
+        head = bracket_body.split("|", 1)[0]
+        for token in re.split(r"[,\s]+", head.strip()):
+            tok = token.strip()
+            if _DOC_ID_RE.match(tok):
+                found.append(tok)
+    return found
 
 
 def citation_supported(answer: str, expected_doc_ids: list[str]) -> bool:
-    """True when at least one expected doc is cited AND no unexpected doc ID is fabricated."""
+    """True when at least one expected doc is cited AND no unexpected doc ID is cited."""
     cited = set(extract_citations(answer))
     expected = set(expected_doc_ids)
     return bool(cited & expected) and cited.issubset(expected)
 
 
 def is_abstention(answer: str) -> bool:
-    lowered = answer.strip().lower()
+    """True only for clean abstentions (handles surrounding quotes/markdown, rejects mixed answers)."""
+    cleaned = answer.strip().strip("\"'`*_ ").lower()
+    if not cleaned:
+        return False
     prefixes = (
         "insufficient evidence",
         "cannot answer",
         "not covered in the provided",
         "not found in the provided",
     )
-    return lowered.startswith(prefixes)
+    if not cleaned.startswith(prefixes):
+        return False
+    if extract_citations(answer) or re.search(r"\b(however|but)\b", cleaned):
+        return False
+    return True

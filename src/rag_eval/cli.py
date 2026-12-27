@@ -3,11 +3,13 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+import hashlib
 import json
 from pathlib import Path
 import sys
 import time
 
+import httpx
 from rich.console import Console
 from rich.table import Table
 
@@ -29,6 +31,7 @@ from rag_eval.retrievers import (
 )
 
 console = Console()
+SCHEMA_VERSION = "1.2"
 
 
 @dataclass(frozen=True)
@@ -42,18 +45,19 @@ class EvalCase:
     answerable: bool
 
 
-def _load_eval_set(path: Path) -> list[EvalCase]:
+def _load_eval_set(path: Path) -> tuple[list[EvalCase], str]:
     if not path.exists():
         raise FileNotFoundError(f"Eval set not found: {path}")
+    raw_bytes = path.read_bytes()
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
     cases: list[EvalCase] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in raw_bytes.decode("utf-8").splitlines():
         if not line.strip():
             continue
-        raw = json.loads(line)
-        cases.append(EvalCase(**raw))
+        cases.append(EvalCase(**json.loads(line)))
     if not cases:
         raise ValueError(f"Eval set is empty: {path}")
-    return cases
+    return cases, digest
 
 
 def _build_retrievers(docs):
@@ -66,7 +70,8 @@ def _build_retrievers(docs):
 
 def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
     docs = load_corpus(root / "corpus" / "docs")
-    cases = [c for c in _load_eval_set(root / "eval" / "eval_set.jsonl") if c.answerable]
+    all_cases, eval_sha = _load_eval_set(root / "eval" / "eval_set.jsonl")
+    cases = [c for c in all_cases if c.answerable]
     if not cases:
         console.print("[red]No answerable cases found in eval_set.jsonl[/red]")
         return 2
@@ -158,7 +163,8 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
     reports_dir.mkdir(parents=True, exist_ok=True)
     safe_name = Path(out_prefix).name or "latest"
     payload = {
-        "schema_version": "1.1",
+        "schema_version": SCHEMA_VERSION,
+        "eval_set_sha256": eval_sha,
         "corpus_docs": len(docs),
         "answerable_queries": len(cases),
         "summary": summary_rows,
@@ -172,7 +178,7 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
 
 def _run_generate(root: Path, strategy: str, live: bool) -> int:
     docs = load_corpus(root / "corpus" / "docs")
-    cases = _load_eval_set(root / "eval" / "eval_set.jsonl")
+    cases, _ = _load_eval_set(root / "eval" / "eval_set.jsonl")
     retrievers = {r.name: r for r in _build_retrievers(docs)}
     if strategy not in retrievers:
         console.print(f"[red]Unknown strategy:[/red] {strategy}")
@@ -216,29 +222,49 @@ def _run_generate(root: Path, strategy: str, live: bool) -> int:
     return 0
 
 
+def _index_summary(rows: list[dict]) -> dict[str, dict] | None:
+    seen: dict[str, dict] = {}
+    for row in rows:
+        name = row.get("strategy")
+        if not name or name in seen:
+            return None
+        seen[name] = row
+    return seen
+
+
 def _run_diff(baseline_path: Path, candidate_path: Path, max_drop: float = 0.02) -> int:
     base_raw = json.loads(baseline_path.read_text(encoding="utf-8"))
     cand_raw = json.loads(candidate_path.read_text(encoding="utf-8"))
 
+    if base_raw.get("schema_version") != cand_raw.get("schema_version"):
+        console.print("[red]Incomparable reports:[/red] schema_version differs.")
+        return 1
+    if base_raw.get("eval_set_sha256") != cand_raw.get("eval_set_sha256"):
+        console.print("[red]Incomparable reports:[/red] eval_set_sha256 differs.")
+        return 1
     if base_raw.get("answerable_queries") != cand_raw.get("answerable_queries"):
         console.print("[red]Incomparable reports:[/red] answerable_queries count differs.")
         return 1
 
-    base = {r["strategy"]: r for r in base_raw.get("summary", [])}
-    cand = {r["strategy"]: r for r in cand_raw.get("summary", [])}
+    base = _index_summary(base_raw.get("summary", []))
+    cand = _index_summary(cand_raw.get("summary", []))
     if not base or not cand or set(base) != set(cand):
-        console.print("[red]Incomparable reports:[/red] strategy sets do not match.")
+        console.print("[red]Incomparable reports:[/red] missing, duplicate, or mismatched strategies.")
         return 1
 
     regressed = False
     tol = max_drop + 1e-9
-    metrics = ("recall_at_1", "recall_at_3", "mrr_at_5", "fact_at_3")
+    metrics = ("recall_at_1", "recall_at_3", "mrr_at_5", "fact_at_1", "fact_at_3")
     for name in sorted(base):
         b, c = base[name], cand[name]
-        deltas = {m: round(c.get(m, 0.0) - b.get(m, 0.0), 4) for m in metrics}
+        if any(m not in b or m not in c for m in metrics):
+            console.print(f"[red]Missing required metric(s) for {name}[/red]")
+            return 1
+        deltas = {m: round(c[m] - b[m], 4) for m in metrics}
         console.print(
             f"{name}: R@1 {deltas['recall_at_1']:+.3f}, R@3 {deltas['recall_at_3']:+.3f}, "
-            f"MRR@5 {deltas['mrr_at_5']:+.3f}, Fact@3 {deltas['fact_at_3']:+.3f}"
+            f"MRR@5 {deltas['mrr_at_5']:+.3f}, Fact@1 {deltas['fact_at_1']:+.3f}, "
+            f"Fact@3 {deltas['fact_at_3']:+.3f}"
         )
         if any(d < -tol for d in deltas.values()):
             regressed = True
@@ -271,6 +297,6 @@ def main() -> None:
             sys.exit(_run_generate(args.root, strategy=args.strategy, live=args.live))
         if args.cmd == "diff":
             sys.exit(_run_diff(args.baseline, args.candidate))
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, httpx.HTTPError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         sys.exit(2)

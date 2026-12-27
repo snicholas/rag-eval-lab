@@ -63,34 +63,43 @@ def fixed_size_chunks(
 
 
 def section_aware_chunks(docs: list[Document]) -> list[Chunk]:
-    """Split on Markdown H2 headings (outside fenced code blocks) and preserve preamble + doc title."""
+    """Split on Markdown H2 headings (outside fenced ``` / ~~~ blocks) and preserve preamble."""
+    fence_re = re.compile(r"^\s*(`{3,}|~{3,})")
     chunks: list[Chunk] = []
     for doc in docs:
         lines = doc.content.splitlines()
         sections: list[tuple[str, list[str]]] = []
         current_title = "Preamble"
         current_lines: list[str] = []
-        in_fence = False
+        fence_char: str | None = None
+        fence_len = 0
 
         for line in lines:
-            stripped = line.strip()
-            if stripped.startswith("```"):
-                in_fence = not in_fence
-            if not in_fence and line.startswith("## "):
-                if any(l.strip() for l in current_lines):
+            fence_match = fence_re.match(line)
+            if fence_match:
+                marker = fence_match.group(1)
+                if fence_char is None:
+                    fence_char = marker[0]
+                    fence_len = len(marker)
+                elif marker[0] == fence_char and len(marker) >= fence_len and line.strip() == marker:
+                    fence_char = None
+                    fence_len = 0
+
+            if fence_char is None and line.startswith("## "):
+                if any(ln.strip() for ln in current_lines):
                     sections.append((current_title, current_lines))
                 current_title = line[3:].strip()
                 current_lines = [line]
             else:
                 current_lines.append(line)
 
-        if any(l.strip() for l in current_lines):
+        if any(ln.strip() for ln in current_lines):
             sections.append((current_title, current_lines))
 
-        # Drop pure H1-only preamble if it only repeats doc.title; keep any substantive preamble rules.
+        has_h2 = any(title != "Preamble" for title, _ in sections)
         for i, (sec_title, sec_lines) in enumerate(sections):
             body = "\n".join(sec_lines).strip()
-            if sec_title == "Preamble" and body.lstrip("# ").strip() == doc.title:
+            if has_h2 and sec_title == "Preamble" and body.lstrip("# ").strip() == doc.title:
                 continue
             contextual_text = body if body.startswith(f"# {doc.title}") else f"{doc.title}\n{body}"
             chunks.append(
