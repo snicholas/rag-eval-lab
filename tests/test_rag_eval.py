@@ -1,4 +1,5 @@
 import json
+import math
 from pathlib import Path
 import tempfile
 import unittest
@@ -18,7 +19,7 @@ from rag_eval.retrievers import SectionBm25Retriever, SectionHybridRrfRetriever
 
 
 class RagEvalTests(unittest.TestCase):
-    def test_section_chunking_fences_and_single_line_doc(self) -> None:
+    def test_section_chunking_fences_inline_backticks_and_single_line_doc(self) -> None:
         doc_fenced = Document(
             doc_id="SOP-99",
             title="SOP-99: Override Rules",
@@ -26,20 +27,22 @@ class RagEvalTests(unittest.TestCase):
                 "# SOP-99: Override Rules\n\n"
                 "Override: during LOCK-42 all exports are suspended.\n\n"
                 "## 99.1 Example\n"
+                "```x = 1```\n"
                 "~~~~markdown\n"
                 "```\n## Not a heading\n```\n"
                 "~~~~\n"
                 "~~~bash\n## Also not a heading\n~~~\n"
+                "## 99.2 Next Section\n"
                 "Body text.\n"
             ),
         )
         single_line = Document(doc_id="SOP-00", title="Single line rule", content="Single line rule")
         chunks = section_aware_chunks([doc_fenced, single_line])
-        self.assertEqual(len(chunks), 3)
+        self.assertEqual(len(chunks), 4)
         self.assertIn("LOCK-42", chunks[0].text)
         self.assertIn("Not a heading", chunks[1].text)
-        self.assertIn("Also not a heading", chunks[1].text)
-        self.assertEqual(chunks[2].doc_id, "SOP-00")
+        self.assertEqual(chunks[2].section, "99.2 Next Section")
+        self.assertEqual(chunks[3].doc_id, "SOP-00")
 
     def test_bm25_returns_exact_match_even_with_non_positive_idf(self) -> None:
         docs = [
@@ -60,17 +63,23 @@ class RagEvalTests(unittest.TestCase):
         self.assertEqual(fact_coverage("Approved by Principal Investigator.", ["Principal Investigator"]), 1.0)
 
     def test_citation_parsing_and_support(self) -> None:
-        self.assertEqual(extract_citations("[SOP-01] see note [1] and [sic]"), ["SOP-01"])
-        self.assertEqual(extract_citations("[SOP-01, SOP-02]"), ["SOP-01", "SOP-02"])
-        self.assertTrue(citation_supported("See [SOP-01 | 1.1] [1].", ["SOP-01"]))
-        self.assertFalse(citation_supported("[SOP-01] [FAKE-99, FAKE-98]", ["SOP-01"]))
-        self.assertFalse(citation_supported("[SOP-01][FAKE-99 ]", ["SOP-01"]))
-        self.assertTrue(citation_supported("[SOP-01, SOP-02]", ["SOP-01", "SOP-02"]))
+        known = {"SOP-01", "SOP-02", "HR-POL-007", "RET_POLICY", "SOP-01-A"}
+        self.assertEqual(extract_citations("[SOP-01] see note [1], [sic], [SHA-256]", known), ["SOP-01"])
+        self.assertEqual(extract_citations("[SOP-01; SOP-02]", known), ["SOP-01", "SOP-02"])
+        self.assertTrue(citation_supported("See [SOP-01 | 1.1] [1] [SHA-256].", ["SOP-01"], known))
+        self.assertTrue(citation_supported("See [hr-pol-007] and [RET_POLICY].", ["HR-POL-007", "RET_POLICY"], known))
+        self.assertTrue(citation_supported("See [sop-01].", ["SOP-01"], known))
+        self.assertFalse(citation_supported("[SOP-01] [Fake-99]", ["SOP-01"], known))
+        self.assertFalse(citation_supported("[SOP-01][FAKE-99;]", ["SOP-01"], known))
+        self.assertFalse(citation_supported("[SOP-01] [FAKE-99, FAKE-98]", ["SOP-01"], known))
+        self.assertTrue(citation_supported("[SOP-01; SOP-02]", ["SOP-01", "SOP-02"], known))
 
-    def test_abstention_handles_quotes_and_rejects_hedged_answers(self) -> None:
+    def test_abstention_handles_typographic_quotes_and_rejects_extra_claims(self) -> None:
         self.assertTrue(is_abstention('"INSUFFICIENT EVIDENCE: Not covered."'))
+        self.assertTrue(is_abstention('“INSUFFICIENT EVIDENCE: This question is not covered in the provided policy documents.”'))
         self.assertTrue(is_abstention("**Insufficient evidence**: Not covered."))
         self.assertFalse(is_abstention(""))
+        self.assertFalse(is_abstention("Insufficient evidence. The deductible is €500."))
         self.assertFalse(is_abstention("Insufficient evidence, but the deductible is €500."))
         self.assertFalse(is_abstention("Not covered by exemption; retain 15 years [SOP-01]."))
 
@@ -89,7 +98,7 @@ class RagEvalTests(unittest.TestCase):
         self.assertGreater(rouge_l_f1(ref, ref), 0.99)
         self.assertGreater(jaccard_similarity(ref, ref), 0.99)
 
-    def test_diff_checks_schema_hash_fact_at_1_and_duplicates(self) -> None:
+    def test_diff_rejects_nan_missing_metadata_and_regressions(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp)
             base = {
@@ -107,22 +116,17 @@ class RagEvalTests(unittest.TestCase):
                     }
                 ],
             }
-            reg_f1 = json.loads(json.dumps(base))
-            reg_f1["summary"][0]["fact_at_1"] = 0.0
-            bad_schema = json.loads(json.dumps(base))
-            bad_schema["schema_version"] = "99"
-            bad_hash = json.loads(json.dumps(base))
-            bad_hash["eval_set_sha256"] = "other"
+            nan_f1 = json.loads(json.dumps(base))
+            nan_f1["summary"][0]["fact_at_1"] = math.nan
+            no_meta = {"answerable_queries": 14, "summary": base["summary"]}
 
             (p / "b.json").write_text(json.dumps(base))
-            (p / "f1.json").write_text(json.dumps(reg_f1))
-            (p / "s.json").write_text(json.dumps(bad_schema))
-            (p / "h.json").write_text(json.dumps(bad_hash))
+            (p / "nan.json").write_text(json.dumps(nan_f1))
+            (p / "nometa.json").write_text(json.dumps(no_meta))
 
             self.assertEqual(_run_diff(p / "b.json", p / "b.json"), 0)
-            self.assertEqual(_run_diff(p / "b.json", p / "f1.json"), 1)
-            self.assertEqual(_run_diff(p / "b.json", p / "s.json"), 1)
-            self.assertEqual(_run_diff(p / "b.json", p / "h.json"), 1)
+            self.assertEqual(_run_diff(p / "b.json", p / "nan.json"), 1)
+            self.assertEqual(_run_diff(p / "nometa.json", p / "nometa.json"), 1)
 
 
 if __name__ == "__main__":

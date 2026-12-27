@@ -5,6 +5,7 @@ from collections import defaultdict
 from dataclasses import dataclass
 import hashlib
 import json
+import math
 from pathlib import Path
 import sys
 import time
@@ -178,6 +179,7 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
 
 def _run_generate(root: Path, strategy: str, live: bool) -> int:
     docs = load_corpus(root / "corpus" / "docs")
+    known_doc_ids = {d.doc_id for d in docs}
     cases, _ = _load_eval_set(root / "eval" / "eval_set.jsonl")
     retrievers = {r.name: r for r in _build_retrievers(docs)}
     if strategy not in retrievers:
@@ -197,7 +199,9 @@ def _run_generate(root: Path, strategy: str, live: bool) -> int:
             if is_abstention(answer):
                 false_abstentions += 1
             answerable_facts.append(fact_coverage(answer, case.expected_facts))
-            answerable_cites.append(1.0 if citation_supported(answer, case.expected_doc_ids) else 0.0)
+            answerable_cites.append(
+                1.0 if citation_supported(answer, case.expected_doc_ids, known_doc_ids=known_doc_ids) else 0.0
+            )
             answerable_jaccard.append(jaccard_similarity(answer, case.gold_reference))
             answerable_rouge.append(rouge_l_f1(answer, case.gold_reference))
         else:
@@ -236,15 +240,13 @@ def _run_diff(baseline_path: Path, candidate_path: Path, max_drop: float = 0.02)
     base_raw = json.loads(baseline_path.read_text(encoding="utf-8"))
     cand_raw = json.loads(candidate_path.read_text(encoding="utf-8"))
 
-    if base_raw.get("schema_version") != cand_raw.get("schema_version"):
-        console.print("[red]Incomparable reports:[/red] schema_version differs.")
-        return 1
-    if base_raw.get("eval_set_sha256") != cand_raw.get("eval_set_sha256"):
-        console.print("[red]Incomparable reports:[/red] eval_set_sha256 differs.")
-        return 1
-    if base_raw.get("answerable_queries") != cand_raw.get("answerable_queries"):
-        console.print("[red]Incomparable reports:[/red] answerable_queries count differs.")
-        return 1
+    for field in ("schema_version", "eval_set_sha256", "answerable_queries"):
+        if base_raw.get(field) in (None, "") or cand_raw.get(field) in (None, ""):
+            console.print(f"[red]Incomparable reports:[/red] missing required field {field}.")
+            return 1
+        if base_raw.get(field) != cand_raw.get(field):
+            console.print(f"[red]Incomparable reports:[/red] {field} differs.")
+            return 1
 
     base = _index_summary(base_raw.get("summary", []))
     cand = _index_summary(cand_raw.get("summary", []))
@@ -257,9 +259,12 @@ def _run_diff(baseline_path: Path, candidate_path: Path, max_drop: float = 0.02)
     metrics = ("recall_at_1", "recall_at_3", "mrr_at_5", "fact_at_1", "fact_at_3")
     for name in sorted(base):
         b, c = base[name], cand[name]
-        if any(m not in b or m not in c for m in metrics):
-            console.print(f"[red]Missing required metric(s) for {name}[/red]")
-            return 1
+        for m in metrics:
+            for label, row in (("baseline", b), ("candidate", c)):
+                val = row.get(m)
+                if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val) or not (0.0 <= val <= 1.0):
+                    console.print(f"[red]Invalid metric {m} in {label} for {name}:[/red] {val}")
+                    return 1
         deltas = {m: round(c[m] - b[m], 4) for m in metrics}
         console.print(
             f"{name}: R@1 {deltas['recall_at_1']:+.3f}, R@3 {deltas['recall_at_3']:+.3f}, "

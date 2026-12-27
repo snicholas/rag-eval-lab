@@ -78,10 +78,13 @@ def section_aware_chunks(docs: list[Document]) -> list[Chunk]:
             fence_match = fence_re.match(line)
             if fence_match:
                 marker = fence_match.group(1)
+                rest = line[fence_match.end() :]
                 if fence_char is None:
-                    fence_char = marker[0]
-                    fence_len = len(marker)
-                elif marker[0] == fence_char and len(marker) >= fence_len and line.strip() == marker:
+                    # Ignore single-line inline fenced snippets like ```x = 1```
+                    if marker not in rest:
+                        fence_char = marker[0]
+                        fence_len = len(marker)
+                elif marker[0] == fence_char and len(marker) >= fence_len and not rest.strip():
                     fence_char = None
                     fence_len = 0
 

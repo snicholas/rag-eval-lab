@@ -79,32 +79,40 @@ def rouge_l_f1(prediction: str, reference: str) -> float:
     return 2 * precision * recall / (precision + recall)
 
 
-_DOC_ID_RE = re.compile(r"^[A-Z][A-Z0-9_]*-\d+$")
+_NON_DOC_BRACKETS = frozenset({"sic", "sha-256", "sha256", "md5"})
+_DOC_LIKE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(?:-[A-Za-z0-9_]+|_[A-Za-z0-9_]+)+$")
 
 
-def extract_citations(answer: str) -> list[str]:
-    """Extract policy/document IDs from [SOP-01], [SOP-01 | 1.1], or [SOP-01, SOP-02]."""
+def extract_citations(answer: str, known_doc_ids: set[str] | None = None) -> list[str]:
+    """Extract policy/document IDs from brackets (case-insensitive, supports , and ;)."""
+    known_lower = {d.lower() for d in known_doc_ids} if known_doc_ids else set()
     found: list[str] = []
     for bracket_body in re.findall(r"\[([^\]]+)\]", answer):
         head = bracket_body.split("|", 1)[0]
-        for token in re.split(r"[,\s]+", head.strip()):
-            tok = token.strip()
-            if _DOC_ID_RE.match(tok):
+        for raw_tok in re.split(r"[,;\s]+", head.strip()):
+            tok = raw_tok.strip(".,;:")
+            if not tok or tok.isdigit() or tok.lower() in _NON_DOC_BRACKETS:
+                continue
+            if tok.lower() in known_lower or _DOC_LIKE_RE.match(tok):
                 found.append(tok)
     return found
 
 
-def citation_supported(answer: str, expected_doc_ids: list[str]) -> bool:
-    """True when at least one expected doc is cited AND no unexpected doc ID is cited."""
-    cited = set(extract_citations(answer))
-    expected = set(expected_doc_ids)
+def citation_supported(
+    answer: str, expected_doc_ids: list[str], known_doc_ids: set[str] | None = None
+) -> bool:
+    """True when at least one expected doc is cited AND no unexpected/fabricated doc ID is cited."""
+    cited = {c.lower() for c in extract_citations(answer, known_doc_ids=known_doc_ids)}
+    expected = {d.lower() for d in expected_doc_ids}
     return bool(cited & expected) and cited.issubset(expected)
 
 
 def is_abstention(answer: str) -> bool:
-    """True only for clean abstentions (handles surrounding quotes/markdown, rejects mixed answers)."""
-    cleaned = answer.strip().strip("\"'`*_ ").lower()
+    """True only for clean canonical abstentions (handles quotes/markdown, rejects extra claims)."""
+    cleaned = answer.strip().strip("\"'`*_“”‘’ ").lower()
     if not cleaned:
+        return False
+    if extract_citations(answer) or re.search(r"\b(however|but)\b", cleaned):
         return False
     prefixes = (
         "insufficient evidence",
@@ -114,6 +122,8 @@ def is_abstention(answer: str) -> bool:
     )
     if not cleaned.startswith(prefixes):
         return False
-    if extract_citations(answer) or re.search(r"\b(however|but)\b", cleaned):
-        return False
-    return True
+    # Allow only the canonical refusal sentence or a short refusal without extra factual clauses.
+    canonical = "insufficient evidence: this question is not covered in the provided policy documents."
+    if cleaned == canonical or len(cleaned.split()) <= 14 and not re.search(r"\d", cleaned):
+        return True
+    return False
