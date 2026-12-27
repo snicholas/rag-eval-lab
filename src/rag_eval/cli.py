@@ -14,8 +14,8 @@ from rich.table import Table
 from rag_eval.chunking import load_corpus
 from rag_eval.generator import generate_answer
 from rag_eval.metrics import (
+    citation_supported,
     fact_coverage,
-    has_valid_citation,
     is_abstention,
     jaccard_similarity,
     recall_at_k,
@@ -43,12 +43,16 @@ class EvalCase:
 
 
 def _load_eval_set(path: Path) -> list[EvalCase]:
+    if not path.exists():
+        raise FileNotFoundError(f"Eval set not found: {path}")
     cases: list[EvalCase] = []
     for line in path.read_text(encoding="utf-8").splitlines():
         if not line.strip():
             continue
         raw = json.loads(line)
         cases.append(EvalCase(**raw))
+    if not cases:
+        raise ValueError(f"Eval set is empty: {path}")
     return cases
 
 
@@ -63,13 +67,16 @@ def _build_retrievers(docs):
 def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
     docs = load_corpus(root / "corpus" / "docs")
     cases = [c for c in _load_eval_set(root / "eval" / "eval_set.jsonl") if c.answerable]
+    if not cases:
+        console.print("[red]No answerable cases found in eval_set.jsonl[/red]")
+        return 2
     retrievers = _build_retrievers(docs)
 
     summary_rows: list[dict] = []
     category_rows: dict[str, dict[str, dict]] = defaultdict(dict)
 
     for retriever in retrievers:
-        r1_list, r3_list, mrr_list, fact3_list, lat_list = [], [], [], [], []
+        r1_list, r3_list, mrr_list, f1_list, f3_list, lat_list = [], [], [], [], [], []
         by_cat: dict[str, list[dict]] = defaultdict(list)
 
         for case in cases:
@@ -78,19 +85,22 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
             elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
             doc_ids = [h.chunk.doc_id for h in hits]
+            top1_text = hits[0].chunk.text if hits else ""
             top3_text = "\n".join(h.chunk.text for h in hits[:3])
 
             r1 = recall_at_k(doc_ids, case.expected_doc_ids, 1)
             r3 = recall_at_k(doc_ids, case.expected_doc_ids, 3)
             mrr = reciprocal_rank(doc_ids, case.expected_doc_ids)
+            f1 = fact_coverage(top1_text, case.expected_facts)
             f3 = fact_coverage(top3_text, case.expected_facts)
 
             r1_list.append(r1)
             r3_list.append(r3)
             mrr_list.append(mrr)
-            fact3_list.append(f3)
+            f1_list.append(f1)
+            f3_list.append(f3)
             lat_list.append(elapsed_ms)
-            by_cat[case.category].append({"r1": r1, "r3": r3, "mrr": mrr, "f3": f3})
+            by_cat[case.category].append({"r1": r1, "f1": f1, "f3": f3})
 
         row = {
             "strategy": retriever.name,
@@ -98,7 +108,8 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
             "recall_at_1": round(sum(r1_list) / len(r1_list), 3),
             "recall_at_3": round(sum(r3_list) / len(r3_list), 3),
             "mrr_at_5": round(sum(mrr_list) / len(mrr_list), 3),
-            "fact_in_top3": round(sum(fact3_list) / len(fact3_list), 3),
+            "fact_at_1": round(sum(f1_list) / len(f1_list), 3),
+            "fact_at_3": round(sum(f3_list) / len(f3_list), 3),
             "avg_latency_ms": round(sum(lat_list) / len(lat_list), 2),
         }
         summary_rows.append(row)
@@ -106,13 +117,12 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
         for cat, items in by_cat.items():
             category_rows[retriever.name][cat] = {
                 "recall_at_1": round(sum(x["r1"] for x in items) / len(items), 3),
-                "recall_at_3": round(sum(x["r3"] for x in items) / len(items), 3),
-                "mrr_at_5": round(sum(x["mrr"] for x in items) / len(items), 3),
-                "fact_in_top3": round(sum(x["f3"] for x in items) / len(items), 3),
+                "fact_at_1": round(sum(x["f1"] for x in items) / len(items), 3),
+                "fact_at_3": round(sum(x["f3"] for x in items) / len(items), 3),
             }
 
-    table = Table(title="Stage 1: Retrieval Benchmark (Answerable Queries, n=14)")
-    for col in ["Strategy", "Chunks", "Recall@1", "Recall@3", "MRR@5", "Fact@3", "Latency (ms)"]:
+    table = Table(title=f"Stage 1: Retrieval Benchmark (Answerable Queries, n={len(cases)})")
+    for col in ["Strategy", "Chunks", "Recall@1", "Recall@3", "MRR@5", "Fact@1", "Fact@3", "Latency (ms)"]:
         table.add_column(col, justify="right" if col != "Strategy" else "left")
 
     for r in summary_rows:
@@ -122,12 +132,13 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
             f"{r['recall_at_1']:.3f}",
             f"{r['recall_at_3']:.3f}",
             f"{r['mrr_at_5']:.3f}",
-            f"{r['fact_in_top3']:.3f}",
+            f"{r['fact_at_1']:.3f}",
+            f"{r['fact_at_3']:.3f}",
             f"{r['avg_latency_ms']:.2f}",
         )
     console.print(table)
 
-    cat_table = Table(title="Per-Category Breakdown (Recall@1 / Fact@3)")
+    cat_table = Table(title="Per-Category Breakdown (Fact@1 / Fact@3)")
     cat_table.add_column("Strategy")
     categories = sorted({c.category for c in cases})
     for cat in categories:
@@ -137,7 +148,7 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
         cat_table.add_row(
             name,
             *[
-                f"{category_rows[name][c]['recall_at_1']:.2f} / {category_rows[name][c]['fact_in_top3']:.2f}"
+                f"{category_rows[name][c]['fact_at_1']:.2f} / {category_rows[name][c]['fact_at_3']:.2f}"
                 for c in categories
             ],
         )
@@ -145,19 +156,21 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
 
     reports_dir = root / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
+    safe_name = Path(out_prefix).name or "latest"
     payload = {
+        "schema_version": "1.1",
         "corpus_docs": len(docs),
         "answerable_queries": len(cases),
         "summary": summary_rows,
         "by_category": category_rows,
     }
-    (reports_dir / f"{out_prefix}.json").write_text(
+    (reports_dir / f"{safe_name}.json").write_text(
         json.dumps(payload, indent=2), encoding="utf-8"
     )
     return 0
 
 
-def _run_generate(root: Path, strategy: str, offline: bool) -> int:
+def _run_generate(root: Path, strategy: str, live: bool) -> int:
     docs = load_corpus(root / "corpus" / "docs")
     cases = _load_eval_set(root / "eval" / "eval_set.jsonl")
     retrievers = {r.name: r for r in _build_retrievers(docs)}
@@ -167,15 +180,18 @@ def _run_generate(root: Path, strategy: str, offline: bool) -> int:
     retriever = retrievers[strategy]
 
     answerable_facts, answerable_cites, answerable_jaccard, answerable_rouge = [], [], [], []
+    false_abstentions = 0
     abstention_ok, abstention_total = 0, 0
     backend_used = ""
 
     for case in cases:
         hits = retriever.retrieve(case.question, top_k=3)
-        answer, backend_used = generate_answer(case.question, hits, offline=offline)
+        answer, backend_used = generate_answer(case.question, hits, live=live)
         if case.answerable:
+            if is_abstention(answer):
+                false_abstentions += 1
             answerable_facts.append(fact_coverage(answer, case.expected_facts))
-            answerable_cites.append(1.0 if has_valid_citation(answer, case.expected_doc_ids) else 0.0)
+            answerable_cites.append(1.0 if citation_supported(answer, case.expected_doc_ids) else 0.0)
             answerable_jaccard.append(jaccard_similarity(answer, case.gold_reference))
             answerable_rouge.append(rouge_l_f1(answer, case.gold_reference))
         else:
@@ -183,33 +199,48 @@ def _run_generate(root: Path, strategy: str, offline: bool) -> int:
             if is_abstention(answer):
                 abstention_ok += 1
 
+    n_ans = len(answerable_facts)
     table = Table(title=f"Stage 2: Generation & Abstention Audit ({strategy} | {backend_used})")
     table.add_column("Metric")
     table.add_column("Score", justify="right")
-    table.add_row("Answerable Fact Coverage", f"{sum(answerable_facts) / len(answerable_facts):.3f}")
-    table.add_row("ROUGE-L F1 (vs gold)", f"{sum(answerable_rouge) / len(answerable_rouge):.3f}")
-    table.add_row("Jaccard Similarity (vs gold)", f"{sum(answerable_jaccard) / len(answerable_jaccard):.3f}")
-    table.add_row("Valid Citation Rate", f"{sum(answerable_cites) / len(answerable_cites):.3f}")
-    table.add_row("Out-of-Scope Abstention", f"{abstention_ok / max(1, abstention_total):.3f}")
+    table.add_row("Answerable Fact Coverage", f"{sum(answerable_facts) / n_ans:.3f}" if n_ans else "N/A")
+    table.add_row("ROUGE-L F1 (vs gold)", f"{sum(answerable_rouge) / n_ans:.3f}" if n_ans else "N/A")
+    table.add_row("Jaccard Similarity (vs gold)", f"{sum(answerable_jaccard) / n_ans:.3f}" if n_ans else "N/A")
+    table.add_row("Supported Citation Rate", f"{sum(answerable_cites) / n_ans:.3f}" if n_ans else "N/A")
+    table.add_row("False Abstention Rate", f"{false_abstentions / n_ans:.3f}" if n_ans else "N/A")
+    table.add_row(
+        "Out-of-Scope Abstention",
+        f"{abstention_ok / abstention_total:.3f}" if abstention_total else "N/A",
+    )
     console.print(table)
     return 0
 
 
-def _run_diff(baseline_path: Path, candidate_path: Path) -> int:
-    base = {r["strategy"]: r for r in json.loads(baseline_path.read_text())["summary"]}
-    cand = {r["strategy"]: r for r in json.loads(candidate_path.read_text())["summary"]}
+def _run_diff(baseline_path: Path, candidate_path: Path, max_drop: float = 0.02) -> int:
+    base_raw = json.loads(baseline_path.read_text(encoding="utf-8"))
+    cand_raw = json.loads(candidate_path.read_text(encoding="utf-8"))
+
+    if base_raw.get("answerable_queries") != cand_raw.get("answerable_queries"):
+        console.print("[red]Incomparable reports:[/red] answerable_queries count differs.")
+        return 1
+
+    base = {r["strategy"]: r for r in base_raw.get("summary", [])}
+    cand = {r["strategy"]: r for r in cand_raw.get("summary", [])}
+    if not base or not cand or set(base) != set(cand):
+        console.print("[red]Incomparable reports:[/red] strategy sets do not match.")
+        return 1
+
     regressed = False
-    for name, c in cand.items():
-        b = base.get(name)
-        if not b:
-            continue
-        delta_r3 = c["recall_at_3"] - b["recall_at_3"]
-        delta_mrr = c["mrr_at_5"] - b["mrr_at_5"]
+    tol = max_drop + 1e-9
+    metrics = ("recall_at_1", "recall_at_3", "mrr_at_5", "fact_at_3")
+    for name in sorted(base):
+        b, c = base[name], cand[name]
+        deltas = {m: round(c.get(m, 0.0) - b.get(m, 0.0), 4) for m in metrics}
         console.print(
-            f"{name}: Recall@3 {b['recall_at_3']:.3f} -> {c['recall_at_3']:.3f} ({delta_r3:+.3f}), "
-            f"MRR@5 {b['mrr_at_5']:.3f} -> {c['mrr_at_5']:.3f} ({delta_mrr:+.3f})"
+            f"{name}: R@1 {deltas['recall_at_1']:+.3f}, R@3 {deltas['recall_at_3']:+.3f}, "
+            f"MRR@5 {deltas['mrr_at_5']:+.3f}, Fact@3 {deltas['fact_at_3']:+.3f}"
         )
-        if delta_r3 < -0.02 or delta_mrr < -0.02:
+        if any(d < -tol for d in deltas.values()):
             regressed = True
     return 1 if regressed else 0
 
@@ -224,16 +255,22 @@ def main() -> None:
 
     gen = sub.add_parser("generate", help="Run Stage 2 generation & abstention audit")
     gen.add_argument("--strategy", default="section_hybrid_rrf")
-    gen.add_argument("--offline", action="store_true")
+    mode = gen.add_mutually_exclusive_group()
+    mode.add_argument("--offline", action="store_true", help="Deterministic extractive baseline (default)")
+    mode.add_argument("--live", action="store_true", help="Use OLLAMA_MODEL or OPENAI_API_KEY")
 
     diff = sub.add_parser("diff", help="Compare two benchmark JSON reports")
     diff.add_argument("baseline", type=Path)
     diff.add_argument("candidate", type=Path)
 
     args = parser.parse_args()
-    if args.cmd == "benchmark":
-        sys.exit(_run_benchmark(args.root, out_prefix=args.out))
-    if args.cmd == "generate":
-        sys.exit(_run_generate(args.root, strategy=args.strategy, offline=args.offline))
-    if args.cmd == "diff":
-        sys.exit(_run_diff(args.baseline, args.candidate))
+    try:
+        if args.cmd == "benchmark":
+            sys.exit(_run_benchmark(args.root, out_prefix=args.out))
+        if args.cmd == "generate":
+            sys.exit(_run_generate(args.root, strategy=args.strategy, live=args.live))
+        if args.cmd == "diff":
+            sys.exit(_run_diff(args.baseline, args.candidate))
+    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        sys.exit(2)

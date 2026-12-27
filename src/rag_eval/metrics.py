@@ -8,11 +8,14 @@ def _tokens(text: str) -> list[str]:
 
 
 def recall_at_k(retrieved_doc_ids: list[str], expected_doc_ids: list[str], k: int) -> float:
+    if k <= 0:
+        raise ValueError("k must be positive")
     if not expected_doc_ids:
         return 1.0
+    unique_expected = list(dict.fromkeys(expected_doc_ids))
     top_k = set(retrieved_doc_ids[:k])
-    hits = sum(1 for d in expected_doc_ids if d in top_k)
-    return hits / len(expected_doc_ids)
+    hits = sum(1 for d in unique_expected if d in top_k)
+    return hits / len(unique_expected)
 
 
 def reciprocal_rank(retrieved_doc_ids: list[str], expected_doc_ids: list[str]) -> float:
@@ -24,11 +27,16 @@ def reciprocal_rank(retrieved_doc_ids: list[str], expected_doc_ids: list[str]) -
 
 
 def fact_coverage(text: str, expected_facts: list[str]) -> float:
-    if not expected_facts:
+    """Word-boundary-aware check for expected facts/thresholds/codes."""
+    cleaned = [f.strip() for f in expected_facts if f.strip()]
+    if not cleaned:
         return 1.0
-    lowered = text.lower()
-    hits = sum(1 for fact in expected_facts if fact.lower() in lowered)
-    return hits / len(expected_facts)
+    hits = 0
+    for fact in cleaned:
+        pattern = re.compile(rf"(?<![A-Za-z0-9]){re.escape(fact)}(?![A-Za-z0-9])", re.IGNORECASE)
+        if pattern.search(text):
+            hits += 1
+    return hits / len(cleaned)
 
 
 def jaccard_similarity(prediction: str, reference: str) -> float:
@@ -36,7 +44,7 @@ def jaccard_similarity(prediction: str, reference: str) -> float:
     pred_set = set(_tokens(prediction))
     ref_set = set(_tokens(reference))
     if not pred_set and not ref_set:
-        return 1.0
+        return 1.0 if prediction.strip() == reference.strip() else 0.0
     if not pred_set or not ref_set:
         return 0.0
     return len(pred_set & ref_set) / len(pred_set | ref_set)
@@ -49,7 +57,6 @@ def rouge_l_f1(prediction: str, reference: str) -> float:
     if not pred or not ref:
         return 0.0
 
-    # Standard DP for LCS length (O(m*n), fast for short answers)
     prev = [0] * (len(ref) + 1)
     for p_tok in pred:
         curr = [0] * (len(ref) + 1)
@@ -69,21 +76,24 @@ def rouge_l_f1(prediction: str, reference: str) -> float:
 
 
 def extract_citations(answer: str) -> list[str]:
-    return re.findall(r"\[([A-Z]+-\d+)\]", answer)
+    """Extract doc IDs from inline citations like [SOP-01], [POL-04], or [SOP-01 | 1.1]."""
+    raw_brackets = re.findall(r"\[([A-Za-z0-9_.\-]+)(?:\s*\|[^\]]*)?\]", answer)
+    return raw_brackets
 
 
-def has_valid_citation(answer: str, expected_doc_ids: list[str]) -> bool:
+def citation_supported(answer: str, expected_doc_ids: list[str]) -> bool:
+    """True when at least one expected doc is cited AND no unexpected doc ID is fabricated."""
     cited = set(extract_citations(answer))
-    return any(doc_id in cited for doc_id in expected_doc_ids)
+    expected = set(expected_doc_ids)
+    return bool(cited & expected) and cited.issubset(expected)
 
 
 def is_abstention(answer: str) -> bool:
-    lowered = answer.lower()
-    markers = (
-        "not covered",
+    lowered = answer.strip().lower()
+    prefixes = (
         "insufficient evidence",
         "cannot answer",
+        "not covered in the provided",
         "not found in the provided",
-        "no information",
     )
-    return any(marker in lowered for marker in markers)
+    return lowered.startswith(prefixes)

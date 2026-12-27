@@ -15,40 +15,58 @@ Rules:
    "INSUFFICIENT EVIDENCE: This question is not covered in the provided policy documents."
 """
 
+_STOPWORDS = frozenset(
+    {
+        "the", "and", "for", "are", "was", "were", "with", "that", "this", "from",
+        "what", "when", "where", "which", "who", "how", "many", "much", "does",
+        "must", "can", "under", "into", "onto", "before", "after", "than", "any",
+    }
+)
+
+
+def _content_tokens(text: str) -> set[str]:
+    return {
+        tok
+        for tok in re.findall(r"[a-z0-9][a-z0-9\-]{2,}", text.lower())
+        if tok not in _STOPWORDS
+    }
+
 
 def _format_context(chunks: list[RetrievedChunk]) -> str:
-    blocks = []
-    for item in chunks:
-        blocks.append(f"[{item.chunk.doc_id} | {item.chunk.section}]\n{item.chunk.text}")
-    return "\n\n---\n\n".join(blocks)
+    return "\n\n---\n\n".join(
+        f"[{item.chunk.doc_id} | {item.chunk.section}]\n{item.chunk.text}"
+        for item in chunks
+    )
 
 
 def _offline_extractive_answer(query: str, chunks: list[RetrievedChunk]) -> str:
-    """Deterministic extractive fallback requiring minimum lexical overlap to avoid hallucinating."""
-    q_tokens = set(re.findall(r"[a-z0-9]{3,}", query.lower()))
+    """Deterministic top-1 extractive baseline: picks the best-overlapping chunk or abstains."""
+    q_tokens = _content_tokens(query)
     if not chunks or not q_tokens:
         return "INSUFFICIENT EVIDENCE: This question is not covered in the provided policy documents."
 
     best_overlap = 0.0
+    best_item: RetrievedChunk | None = None
     for item in chunks[:3]:
-        c_tokens = set(re.findall(r"[a-z0-9]{3,}", item.chunk.text.lower()))
+        c_tokens = _content_tokens(item.chunk.text)
         overlap = len(q_tokens & c_tokens) / max(1, len(q_tokens))
-        best_overlap = max(best_overlap, overlap)
+        if overlap > best_overlap:
+            best_overlap = overlap
+            best_item = item
 
-    if best_overlap < 0.25:
+    if best_item is None or best_overlap < 0.25:
         return "INSUFFICIENT EVIDENCE: This question is not covered in the provided policy documents."
 
-    top = chunks[0].chunk
-    return f"According to [{top.doc_id}]: {top.text}"
+    return f"According to [{best_item.chunk.doc_id}]: {best_item.chunk.text}"
 
 
 def generate_answer(
     query: str,
     chunks: list[RetrievedChunk],
-    offline: bool = False,
+    live: bool = False,
 ) -> tuple[str, str]:
-    """Generate a grounded answer via Ollama, OpenAI-compatible API, or offline baseline."""
-    if offline:
+    """Generate a grounded answer. Defaults to offline extractive mode unless live=True."""
+    if not live:
         return _offline_extractive_answer(query, chunks), "offline-extractive"
 
     context = _format_context(chunks)
@@ -71,7 +89,8 @@ def generate_answer(
             timeout=60.0,
         )
         resp.raise_for_status()
-        return resp.json()["message"]["content"].strip(), f"ollama:{ollama_model}"
+        content = resp.json().get("message", {}).get("content") or ""
+        return content.strip(), f"ollama:{ollama_model}"
 
     openai_key = os.getenv("OPENAI_API_KEY")
     if openai_key:
@@ -91,6 +110,10 @@ def generate_answer(
             timeout=60.0,
         )
         resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"].strip(), f"openai:{model}"
+        choices = resp.json().get("choices") or []
+        content = (choices[0].get("message", {}).get("content") if choices else None) or ""
+        return content.strip(), f"openai:{model}"
 
-    return _offline_extractive_answer(query, chunks), "offline-extractive"
+    raise RuntimeError(
+        "Live generation requested (--live), but neither OLLAMA_MODEL nor OPENAI_API_KEY is set."
+    )
