@@ -17,8 +17,10 @@ from rag_eval.metrics import (
     fact_coverage,
     has_valid_citation,
     is_abstention,
+    jaccard_similarity,
     recall_at_k,
     reciprocal_rank,
+    rouge_l_f1,
 )
 from rag_eval.retrievers import (
     NaiveFixedTfidfRetriever,
@@ -36,6 +38,7 @@ class EvalCase:
     question: str
     expected_doc_ids: list[str]
     expected_facts: list[str]
+    gold_reference: str
     answerable: bool
 
 
@@ -163,7 +166,7 @@ def _run_generate(root: Path, strategy: str, offline: bool) -> int:
         return 2
     retriever = retrievers[strategy]
 
-    answerable_facts, answerable_cites = [], []
+    answerable_facts, answerable_cites, answerable_jaccard, answerable_rouge = [], [], [], []
     abstention_ok, abstention_total = 0, 0
     backend_used = ""
 
@@ -173,6 +176,8 @@ def _run_generate(root: Path, strategy: str, offline: bool) -> int:
         if case.answerable:
             answerable_facts.append(fact_coverage(answer, case.expected_facts))
             answerable_cites.append(1.0 if has_valid_citation(answer, case.expected_doc_ids) else 0.0)
+            answerable_jaccard.append(jaccard_similarity(answer, case.gold_reference))
+            answerable_rouge.append(rouge_l_f1(answer, case.gold_reference))
         else:
             abstention_total += 1
             if is_abstention(answer):
@@ -182,6 +187,8 @@ def _run_generate(root: Path, strategy: str, offline: bool) -> int:
     table.add_column("Metric")
     table.add_column("Score", justify="right")
     table.add_row("Answerable Fact Coverage", f"{sum(answerable_facts) / len(answerable_facts):.3f}")
+    table.add_row("ROUGE-L F1 (vs gold)", f"{sum(answerable_rouge) / len(answerable_rouge):.3f}")
+    table.add_row("Jaccard Similarity (vs gold)", f"{sum(answerable_jaccard) / len(answerable_jaccard):.3f}")
     table.add_row("Valid Citation Rate", f"{sum(answerable_cites) / len(answerable_cites):.3f}")
     table.add_row("Out-of-Scope Abstention", f"{abstention_ok / max(1, abstention_total):.3f}")
     console.print(table)
