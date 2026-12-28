@@ -15,6 +15,7 @@ from rag_eval.metrics import (
     jaccard_similarity,
     rouge_l_f1,
 )
+from rag_eval.graph_retriever import GraphHybridRetriever, GraphSpacyRetriever
 from rag_eval.retrievers import SectionBm25Retriever, SectionHybridRrfRetriever
 
 
@@ -137,6 +138,30 @@ class RagEvalTests(unittest.TestCase):
             self.assertEqual(_run_diff(p / "b.json", p / "nan.json"), 1)
             self.assertEqual(_run_diff(p / "b.json", p / "crit.json"), 1)
             self.assertEqual(_run_diff(p / "nometa.json", p / "nometa.json"), 1)
+
+
+    def test_graph_spacy_two_hop_bridge_retrieval(self) -> None:
+        docs = [
+            Document(
+                doc_id="DOC-A",
+                title="DOC-A",
+                content="# DOC-A\n\n## 1.1 Overview\nProject Atlas uses the Zephyr Engine for storage.",
+            ),
+            Document(
+                doc_id="DOC-B",
+                title="DOC-B",
+                content="# DOC-B\n\n## 2.1 Security\nZephyr Engine requires CMK-EU encryption keys.",
+            ),
+        ]
+        graph_ret = GraphSpacyRetriever(docs)
+        hits, trace = graph_ret.retrieve_with_trace("What encryption keys does Project Atlas require?", top_k=2)
+        doc_ids = [h.chunk.doc_id for h in hits]
+        self.assertIn("DOC-B", doc_ids)
+        self.assertTrue(trace.bridge_entities)
+
+        hybrid_ret = GraphHybridRetriever(docs)
+        h_ids = [h.chunk.doc_id for h in hybrid_ret.retrieve("What encryption keys does Project Atlas require?", top_k=2)]
+        self.assertIn("DOC-B", h_ids)
 
 
 if __name__ == "__main__":

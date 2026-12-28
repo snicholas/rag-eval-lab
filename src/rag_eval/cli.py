@@ -6,7 +6,9 @@ from dataclasses import dataclass
 import hashlib
 import json
 import math
+import os
 from pathlib import Path
+import subprocess
 import sys
 
 import httpx
@@ -15,6 +17,7 @@ from rich.table import Table
 
 from rag_eval.chunking import load_corpus
 from rag_eval.generator import generate_answer
+from rag_eval.graph_retriever import GraphHybridRetriever, GraphSpacyRetriever
 from rag_eval.metrics import (
     citation_supported,
     fact_coverage,
@@ -24,6 +27,7 @@ from rag_eval.metrics import (
     reciprocal_rank,
     rouge_l_f1,
 )
+from rag_eval.musique import prepare_musique_subset
 from rag_eval.retrievers import (
     NaiveFixedTfidfRetriever,
     SectionBm25Retriever,
@@ -66,6 +70,8 @@ def _build_retrievers(docs):
         NaiveFixedTfidfRetriever(docs),
         SectionBm25Retriever(docs),
         SectionHybridRrfRetriever(docs),
+        GraphSpacyRetriever(docs),
+        GraphHybridRetriever(docs),
     ]
 
 
@@ -209,11 +215,13 @@ def _run_budget_sweep(root: Path, corpus_rel: Path, eval_rel: Path) -> int:
 
 
 def _run_generate(
-    root: Path, corpus_rel: Path, eval_rel: Path, strategy: str, live: bool
+    root: Path, corpus_rel: Path, eval_rel: Path, strategy: str, live: bool, limit: int | None = None
 ) -> int:
     docs = load_corpus(root / corpus_rel)
     known_doc_ids = {d.doc_id for d in docs}
     cases, _ = _load_eval_set(root / eval_rel)
+    if limit is not None and limit > 0:
+        cases = cases[:limit]
     retrievers = {r.name: r for r in _build_retrievers(docs)}
     if strategy not in retrievers:
         console.print(f"[red]Unknown strategy:[/red] {strategy}")
@@ -325,6 +333,7 @@ def main() -> None:
 
     gen = sub.add_parser("generate", help="Run Stage 2 generation & abstention audit")
     gen.add_argument("--strategy", default="section_hybrid_rrf")
+    gen.add_argument("--limit", type=int, default=None, help="Limit number of eval cases")
     mode = gen.add_mutually_exclusive_group()
     mode.add_argument("--offline", action="store_true", help="Deterministic extractive baseline (default)")
     mode.add_argument("--live", action="store_true", help="Use OLLAMA_MODEL or OPENAI_API_KEY")
@@ -333,6 +342,12 @@ def main() -> None:
     diff.add_argument("baseline", type=Path)
     diff.add_argument("candidate", type=Path)
 
+    mq = sub.add_parser("prepare-musique", help="Download a deterministic MuSiQue multi-hop subset")
+    mq.add_argument("--limit", type=int, default=60)
+    mq.add_argument("--seed", type=int, default=42)
+
+    sub.add_parser("ui", help="Launch Streamlit visual retrieval & graph inspector")
+
     args = parser.parse_args()
     try:
         if args.cmd == "benchmark":
@@ -340,9 +355,17 @@ def main() -> None:
         if args.cmd == "budget-sweep":
             sys.exit(_run_budget_sweep(args.root, args.corpus, args.eval_set))
         if args.cmd == "generate":
-            sys.exit(_run_generate(args.root, args.corpus, args.eval_set, strategy=args.strategy, live=args.live))
+            sys.exit(_run_generate(args.root, args.corpus, args.eval_set, strategy=args.strategy, live=args.live, limit=args.limit))
         if args.cmd == "diff":
             sys.exit(_run_diff(args.baseline, args.candidate))
+        if args.cmd == "prepare-musique":
+            n_docs, n_q = prepare_musique_subset(args.root, limit=args.limit, seed=args.seed)
+            console.print(f"Prepared MuSiQue subset: {n_docs} paragraphs, {n_q} multi-hop queries.")
+            sys.exit(0)
+        if args.cmd == "ui":
+            ui_path = Path(__file__).with_name("ui.py")
+            env = dict(os.environ, RAG_EVAL_ROOT=str(args.root.resolve()))
+            sys.exit(subprocess.call([sys.executable, "-m", "streamlit", "run", str(ui_path)], env=env))
     except (FileNotFoundError, ValueError, RuntimeError, httpx.HTTPError) as exc:
         console.print(f"[red]Error:[/red] {exc}")
         sys.exit(2)

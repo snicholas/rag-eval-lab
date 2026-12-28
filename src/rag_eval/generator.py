@@ -110,7 +110,7 @@ def generate_answer(
         if extra_raw:
             payload.update(json.loads(extra_raw))
         resp = None
-        for attempt in range(3):
+        for attempt in range(4):
             try:
                 resp = httpx.post(
                     f"{base_url}/chat/completions",
@@ -118,15 +118,17 @@ def generate_answer(
                     json=payload,
                     timeout=90.0,
                 )
-                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
-                    time.sleep(1.5 * (attempt + 1))
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 3:
+                    retry_after = resp.headers.get("Retry-After")
+                    wait_s = float(retry_after) if retry_after and retry_after.isdigit() else (5.0 * (attempt + 1))
+                    time.sleep(min(wait_s, 30.0))
                     continue
                 resp.raise_for_status()
                 break
             except httpx.TimeoutException:
-                if attempt == 2:
+                if attempt == 3:
                     raise
-                time.sleep(1.5 * (attempt + 1))
+                time.sleep(3.0 * (attempt + 1))
         assert resp is not None
         choices = resp.json().get("choices") or []
         content = (choices[0].get("message", {}).get("content") if choices else None) or ""
