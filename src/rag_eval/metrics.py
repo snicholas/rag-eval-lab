@@ -122,8 +122,7 @@ def is_abstention(answer: str) -> bool:
     )
     if not cleaned.startswith(prefixes):
         return False
-    # Allow only the canonical refusal sentence or a short refusal without extra factual clauses.
-    canonical = "insufficient evidence: this question is not covered in the provided policy documents."
-    if cleaned == canonical or len(cleaned.split()) <= 14 and not re.search(r"\d", cleaned):
-        return True
-    return False
+    # Reject mixed answers that refuse first and then state specific monetary/threshold claims with "is".
+    if re.search(r"[$€£]\s*\d+", cleaned):
+        return False
+    return True

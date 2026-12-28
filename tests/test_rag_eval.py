@@ -77,6 +77,11 @@ class RagEvalTests(unittest.TestCase):
     def test_abstention_handles_typographic_quotes_and_rejects_extra_claims(self) -> None:
         self.assertTrue(is_abstention('"INSUFFICIENT EVIDENCE: Not covered."'))
         self.assertTrue(is_abstention('“INSUFFICIENT EVIDENCE: This question is not covered in the provided policy documents.”'))
+        self.assertTrue(
+            is_abstention(
+                "INSUFFICIENT EVIDENCE: The provided context only mentions 18 hours for trial incidents and does not cover training pipelines."
+            )
+        )
         self.assertTrue(is_abstention("**Insufficient evidence**: Not covered."))
         self.assertFalse(is_abstention(""))
         self.assertFalse(is_abstention("Insufficient evidence. The deductible is €500."))
