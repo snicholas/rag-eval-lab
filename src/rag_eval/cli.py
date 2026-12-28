@@ -8,7 +8,6 @@ import json
 import math
 from pathlib import Path
 import sys
-import time
 
 import httpx
 from rich.console import Console
@@ -32,7 +31,7 @@ from rag_eval.retrievers import (
 )
 
 console = Console()
-SCHEMA_VERSION = "1.2"
+SCHEMA_VERSION = "1.3"
 
 
 @dataclass(frozen=True)
@@ -44,6 +43,7 @@ class EvalCase:
     expected_facts: list[str]
     gold_reference: str
     answerable: bool
+    critical: bool = False
 
 
 def _load_eval_set(path: Path) -> tuple[list[EvalCase], str]:
@@ -69,12 +69,14 @@ def _build_retrievers(docs):
     ]
 
 
-def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
-    docs = load_corpus(root / "corpus" / "docs")
-    all_cases, eval_sha = _load_eval_set(root / "eval" / "eval_set.jsonl")
+def _run_benchmark(
+    root: Path, corpus_rel: Path, eval_rel: Path, out_prefix: str = "latest"
+) -> int:
+    docs = load_corpus(root / corpus_rel)
+    all_cases, eval_sha = _load_eval_set(root / eval_rel)
     cases = [c for c in all_cases if c.answerable]
     if not cases:
-        console.print("[red]No answerable cases found in eval_set.jsonl[/red]")
+        console.print("[red]No answerable cases found in eval set[/red]")
         return 2
     retrievers = _build_retrievers(docs)
 
@@ -82,14 +84,11 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
     category_rows: dict[str, dict[str, dict]] = defaultdict(dict)
 
     for retriever in retrievers:
-        r1_list, r3_list, mrr_list, f1_list, f3_list, lat_list = [], [], [], [], [], []
+        r1_list, r3_list, mrr_list, f1_list, f3_list, crit_f3_list = [], [], [], [], [], []
         by_cat: dict[str, list[dict]] = defaultdict(list)
 
         for case in cases:
-            t0 = time.perf_counter()
             hits = retriever.retrieve(case.question, top_k=5)
-            elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
             doc_ids = [h.chunk.doc_id for h in hits]
             top1_text = hits[0].chunk.text if hits else ""
             top3_text = "\n".join(h.chunk.text for h in hits[:3])
@@ -105,7 +104,8 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
             mrr_list.append(mrr)
             f1_list.append(f1)
             f3_list.append(f3)
-            lat_list.append(elapsed_ms)
+            if case.critical:
+                crit_f3_list.append(f3)
             by_cat[case.category].append({"r1": r1, "f1": f1, "f3": f3})
 
         row = {
@@ -116,7 +116,9 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
             "mrr_at_5": round(sum(mrr_list) / len(mrr_list), 3),
             "fact_at_1": round(sum(f1_list) / len(f1_list), 3),
             "fact_at_3": round(sum(f3_list) / len(f3_list), 3),
-            "avg_latency_ms": round(sum(lat_list) / len(lat_list), 2),
+            "critical_fact_at_3": (
+                round(sum(crit_f3_list) / len(crit_f3_list), 3) if crit_f3_list else 1.0
+            ),
         }
         summary_rows.append(row)
 
@@ -128,7 +130,7 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
             }
 
     table = Table(title=f"Stage 1: Retrieval Benchmark (Answerable Queries, n={len(cases)})")
-    for col in ["Strategy", "Chunks", "Recall@1", "Recall@3", "MRR@5", "Fact@1", "Fact@3", "Latency (ms)"]:
+    for col in ["Strategy", "Chunks", "Recall@1", "Recall@3", "MRR@5", "Fact@1", "Fact@3"]:
         table.add_column(col, justify="right" if col != "Strategy" else "left")
 
     for r in summary_rows:
@@ -140,7 +142,6 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
             f"{r['mrr_at_5']:.3f}",
             f"{r['fact_at_1']:.3f}",
             f"{r['fact_at_3']:.3f}",
-            f"{r['avg_latency_ms']:.2f}",
         )
     console.print(table)
 
@@ -177,10 +178,42 @@ def _run_benchmark(root: Path, out_prefix: str = "latest") -> int:
     return 0
 
 
-def _run_generate(root: Path, strategy: str, live: bool) -> int:
-    docs = load_corpus(root / "corpus" / "docs")
+def _run_budget_sweep(root: Path, corpus_rel: Path, eval_rel: Path) -> int:
+    """Compare fact coverage across equal character context budgets (top-k concatenated)."""
+    docs = load_corpus(root / corpus_rel)
+    all_cases, _ = _load_eval_set(root / eval_rel)
+    cases = [c for c in all_cases if c.answerable]
+    naive = NaiveFixedTfidfRetriever(docs)
+    sec_bm25 = SectionBm25Retriever(docs)
+    budgets = (220, 300, 400, 600, 1000)
+
+    table = Table(title="Equal Context-Budget Comparison (Fact Coverage)")
+    table.add_column("Context Budget (chars)", justify="right")
+    table.add_column("naive_fixed_tfidf", justify="right")
+    table.add_column("section_bm25", justify="right")
+
+    for budget in budgets:
+        naive_scores, bm25_scores = [], []
+        for case in cases:
+            n_ctx = "\n".join(h.chunk.text for h in naive.retrieve(case.question, top_k=5))[:budget]
+            b_ctx = "\n".join(h.chunk.text for h in sec_bm25.retrieve(case.question, top_k=5))[:budget]
+            naive_scores.append(fact_coverage(n_ctx, case.expected_facts))
+            bm25_scores.append(fact_coverage(b_ctx, case.expected_facts))
+        table.add_row(
+            str(budget),
+            f"{sum(naive_scores) / len(naive_scores):.3f}",
+            f"{sum(bm25_scores) / len(bm25_scores):.3f}",
+        )
+    console.print(table)
+    return 0
+
+
+def _run_generate(
+    root: Path, corpus_rel: Path, eval_rel: Path, strategy: str, live: bool
+) -> int:
+    docs = load_corpus(root / corpus_rel)
     known_doc_ids = {d.doc_id for d in docs}
-    cases, _ = _load_eval_set(root / "eval" / "eval_set.jsonl")
+    cases, _ = _load_eval_set(root / eval_rel)
     retrievers = {r.name: r for r in _build_retrievers(docs)}
     if strategy not in retrievers:
         console.print(f"[red]Unknown strategy:[/red] {strategy}")
@@ -256,7 +289,7 @@ def _run_diff(baseline_path: Path, candidate_path: Path, max_drop: float = 0.02)
 
     regressed = False
     tol = max_drop + 1e-9
-    metrics = ("recall_at_1", "recall_at_3", "mrr_at_5", "fact_at_1", "fact_at_3")
+    metrics = ("recall_at_1", "recall_at_3", "mrr_at_5", "fact_at_1", "fact_at_3", "critical_fact_at_3")
     for name in sorted(base):
         b, c = base[name], cand[name]
         for m in metrics:
@@ -269,9 +302,11 @@ def _run_diff(baseline_path: Path, candidate_path: Path, max_drop: float = 0.02)
         console.print(
             f"{name}: R@1 {deltas['recall_at_1']:+.3f}, R@3 {deltas['recall_at_3']:+.3f}, "
             f"MRR@5 {deltas['mrr_at_5']:+.3f}, Fact@1 {deltas['fact_at_1']:+.3f}, "
-            f"Fact@3 {deltas['fact_at_3']:+.3f}"
+            f"Fact@3 {deltas['fact_at_3']:+.3f}, Crit@3 {deltas['critical_fact_at_3']:+.3f}"
         )
-        if any(d < -tol for d in deltas.values()):
+        if any(deltas[m] < -tol for m in ("recall_at_1", "recall_at_3", "mrr_at_5", "fact_at_1", "fact_at_3")):
+            regressed = True
+        if deltas["critical_fact_at_3"] < -1e-9:
             regressed = True
     return 1 if regressed else 0
 
@@ -279,10 +314,14 @@ def _run_diff(baseline_path: Path, candidate_path: Path, max_drop: float = 0.02)
 def main() -> None:
     parser = argparse.ArgumentParser(prog="rag-eval")
     parser.add_argument("--root", type=Path, default=Path.cwd())
+    parser.add_argument("--corpus", type=Path, default=Path("corpus/docs"))
+    parser.add_argument("--eval-set", type=Path, default=Path("eval/eval_set.jsonl"))
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     bench = sub.add_parser("benchmark", help="Run Stage 1 retrieval benchmark")
     bench.add_argument("--out", default="latest", help="Output report name prefix")
+
+    sub.add_parser("budget-sweep", help="Compare fact coverage across equal character budgets")
 
     gen = sub.add_parser("generate", help="Run Stage 2 generation & abstention audit")
     gen.add_argument("--strategy", default="section_hybrid_rrf")
@@ -297,9 +336,11 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.cmd == "benchmark":
-            sys.exit(_run_benchmark(args.root, out_prefix=args.out))
+            sys.exit(_run_benchmark(args.root, args.corpus, args.eval_set, out_prefix=args.out))
+        if args.cmd == "budget-sweep":
+            sys.exit(_run_budget_sweep(args.root, args.corpus, args.eval_set))
         if args.cmd == "generate":
-            sys.exit(_run_generate(args.root, strategy=args.strategy, live=args.live))
+            sys.exit(_run_generate(args.root, args.corpus, args.eval_set, strategy=args.strategy, live=args.live))
         if args.cmd == "diff":
             sys.exit(_run_diff(args.baseline, args.candidate))
     except (FileNotFoundError, ValueError, RuntimeError, httpx.HTTPError) as exc:

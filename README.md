@@ -9,6 +9,7 @@ Built to demonstrate why production RAG evaluation must **separate retrieval fro
 ```bash
 uv sync
 uv run rag-eval benchmark --out baseline
+uv run rag-eval budget-sweep
 ```
 
 This runs the deterministic **Stage 1 Retrieval Benchmark** across three strategies:

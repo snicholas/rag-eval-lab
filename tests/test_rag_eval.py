@@ -113,19 +113,24 @@ class RagEvalTests(unittest.TestCase):
                         "mrr_at_5": 1.0,
                         "fact_at_1": 0.9,
                         "fact_at_3": 1.0,
+                        "critical_fact_at_3": 1.0,
                     }
                 ],
             }
             nan_f1 = json.loads(json.dumps(base))
             nan_f1["summary"][0]["fact_at_1"] = math.nan
+            crit_drop = json.loads(json.dumps(base))
+            crit_drop["summary"][0]["critical_fact_at_3"] = 0.99
             no_meta = {"answerable_queries": 14, "summary": base["summary"]}
 
             (p / "b.json").write_text(json.dumps(base))
             (p / "nan.json").write_text(json.dumps(nan_f1))
+            (p / "crit.json").write_text(json.dumps(crit_drop))
             (p / "nometa.json").write_text(json.dumps(no_meta))
 
             self.assertEqual(_run_diff(p / "b.json", p / "b.json"), 0)
             self.assertEqual(_run_diff(p / "b.json", p / "nan.json"), 1)
+            self.assertEqual(_run_diff(p / "b.json", p / "crit.json"), 1)
             self.assertEqual(_run_diff(p / "nometa.json", p / "nometa.json"), 1)
 
 
