@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import os
 import re
+import time
 import httpx
 
 from rag_eval.retrievers import RetrievedChunk
@@ -96,20 +98,36 @@ def generate_answer(
     if openai_key:
         base_url = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
         model = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
-        resp = httpx.post(
-            f"{base_url}/chat/completions",
-            headers={"Authorization": f"Bearer {openai_key}"},
-            json={
-                "model": model,
-                "temperature": 0.0,
-                "messages": [
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-            },
-            timeout=60.0,
-        )
-        resp.raise_for_status()
+        payload: dict = {
+            "model": model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+        extra_raw = os.getenv("OPENAI_EXTRA_BODY")
+        if extra_raw:
+            payload.update(json.loads(extra_raw))
+        resp = None
+        for attempt in range(3):
+            try:
+                resp = httpx.post(
+                    f"{base_url}/chat/completions",
+                    headers={"Authorization": f"Bearer {openai_key}"},
+                    json=payload,
+                    timeout=90.0,
+                )
+                if resp.status_code in (429, 500, 502, 503, 504) and attempt < 2:
+                    time.sleep(1.5 * (attempt + 1))
+                    continue
+                resp.raise_for_status()
+                break
+            except httpx.TimeoutException:
+                if attempt == 2:
+                    raise
+                time.sleep(1.5 * (attempt + 1))
+        assert resp is not None
         choices = resp.json().get("choices") or []
         content = (choices[0].get("message", {}).get("content") if choices else None) or ""
         return content.strip(), f"openai:{model}"
