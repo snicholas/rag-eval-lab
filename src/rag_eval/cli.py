@@ -81,14 +81,20 @@ _STRATEGY_FACTORIES = {
 }
 
 
+def _has_spacy_model() -> bool:
+    import spacy.util
+
+    return spacy.util.is_package("en_core_web_sm")
+
+
 def _build_retrievers(docs, with_semantic: bool = False):
     names = [
         "naive_fixed_tfidf",
         "section_bm25",
         "section_hybrid_rrf",
-        "graph_spacy",
-        "graph_hybrid",
     ]
+    if _has_spacy_model() or with_semantic:
+        names.extend(["graph_spacy", "graph_hybrid"])
     if with_semantic:
         names.extend(["graph_semantic", "graph_semantic_hybrid"])
     return [_STRATEGY_FACTORIES[n](docs) for n in names]

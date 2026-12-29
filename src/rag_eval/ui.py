@@ -91,7 +91,7 @@ if query.strip():
         panels.extend([("graph_semantic", sg_hits), ("graph_semantic_hybrid", sgh_hits)])
         trace = sg_trace
 
-    st.subheader("Graph Traversal Trace (spaCy 2-Hop)")
+    st.subheader("Graph Traversal Trace (2-Hop)")
     c1, c2 = st.columns(2)
     c1.write("**Seed Entities (Query):** " + (", ".join(trace.seed_entities) or "none"))
     c2.write("**Bridge Entities (Hop-2):** " + (", ".join(trace.bridge_entities) or "none"))
