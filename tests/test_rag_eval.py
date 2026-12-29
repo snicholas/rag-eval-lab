@@ -9,8 +9,10 @@ from rag_eval.cli import SCHEMA_VERSION, _run_diff
 from rag_eval.generator import generate_answer
 from rag_eval.metrics import (
     citation_supported,
+    clause_span_attribution,
     extract_citations,
     fact_coverage,
+    has_cross_doc_splice,
     is_abstention,
     jaccard_similarity,
     rouge_l_f1,
@@ -162,6 +164,31 @@ class RagEvalTests(unittest.TestCase):
         hybrid_ret = GraphHybridRetriever(docs)
         h_ids = [h.chunk.doc_id for h in hybrid_ret.retrieve("What encryption keys does Project Atlas require?", top_k=2)]
         self.assertIn("DOC-B", h_ids)
+
+    def test_clause_span_attribution_detects_cross_doc_splice(self) -> None:
+        retrieved = [
+            (
+                "SOP-08#fixed-0",
+                "SOP-08",
+                "Primary health record storage and vector embeddings must remain strictly within EU/EEA regions. Non-EU subprocessors are disallowed",
+            ),
+            (
+                "SOP-01#fixed-2",
+                "SOP-01",
+                "except when a regulatory hold (HOLD-REG) is active on the study identifier.",
+            ),
+        ]
+        spliced = (
+            "Non-EU subprocessors are disallowed except when a regulatory hold (HOLD-REG) "
+            "is active on the study identifier. [SOP-08]"
+        )
+        mapping = clause_span_attribution(spliced, retrieved)
+        self.assertEqual(mapping[0][2], "SOP-08")
+        self.assertEqual(mapping[1][2], "SOP-01")
+        self.assertTrue(has_cross_doc_splice(spliced, retrieved))
+
+        clean = "Non-EU subprocessors are disallowed. [SOP-08]"
+        self.assertFalse(has_cross_doc_splice(clean, retrieved))
 
 
 if __name__ == "__main__":

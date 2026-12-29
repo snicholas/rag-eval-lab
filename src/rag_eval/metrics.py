@@ -126,3 +126,40 @@ def is_abstention(answer: str) -> bool:
     if re.search(r"[$€£]\s*\d+", cleaned):
         return False
     return True
+
+
+def split_clauses(answer: str) -> list[str]:
+    """Split an answer into substantive clauses (stripping inline [DOC-ID] citations)."""
+    no_cites = re.sub(r"\[[^\]]+\]", "", answer)
+    parts = re.split(r"[.;,\n]+|\b(?=except\b|unless\b|provided\b)", no_cites, flags=re.IGNORECASE)
+    return [p.strip() for p in parts if len(_tokens(p)) >= 3]
+
+
+def clause_span_attribution(
+    answer: str, retrieved_chunks: list[tuple[str, str, str]]
+) -> list[tuple[str, str, str, float]]:
+    """Map each answer clause to its best-overlapping (chunk_id, doc_id, jaccard_score) span."""
+    results: list[tuple[str, str, str, float]] = []
+    for clause in split_clauses(answer):
+        best_cid, best_doc, best_score = "", "", 0.0
+        for cid, doc_id, text in retrieved_chunks:
+            score = jaccard_similarity(clause, text)
+            if score > best_score:
+                best_cid, best_doc, best_score = cid, doc_id, score
+        results.append((clause, best_cid, best_doc, round(best_score, 3)))
+    return results
+
+
+def has_cross_doc_splice(
+    answer: str,
+    retrieved_chunks: list[tuple[str, str, str]],
+    min_score: float = 0.15,
+) -> bool:
+    """True when an answer cites a single doc ID while a clause maps strongly to another doc."""
+    cited = {c.lower() for c in extract_citations(answer)}
+    if not cited:
+        return False
+    for _, _, best_doc, score in clause_span_attribution(answer, retrieved_chunks):
+        if best_doc and score >= min_score and best_doc.lower() not in cited:
+            return True
+    return False
