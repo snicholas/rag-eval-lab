@@ -3,6 +3,8 @@ from __future__ import annotations
 from collections import defaultdict
 from dataclasses import dataclass
 import math
+import os
+from pathlib import Path
 import re
 import networkx as nx
 import numpy as np
@@ -177,6 +179,117 @@ class GraphSpacyRetriever:
         return results
 
 
+_EMBEDDER = None
+
+
+def _get_embedder(model_name: str = "BAAI/bge-small-en-v1.5"):
+    global _EMBEDDER
+    if _EMBEDDER is None:
+        from fastembed import TextEmbedding
+
+        cache_dir = os.getenv("FASTEMBED_CACHE_PATH", ".fastembed_cache")
+        local_only = Path(cache_dir).exists()
+        _EMBEDDER = TextEmbedding(
+            model_name=model_name,
+            cache_dir=cache_dir,
+            local_files_only=local_only,
+        )
+    return _EMBEDDER
+
+
+class GraphSemanticRetriever(GraphSpacyRetriever):
+    """spaCy entity graph with fastembed (BAAI/bge-small-en-v1.5) semantic entity linking."""
+
+    name = "graph_semantic"
+
+    def __init__(
+        self,
+        docs: list[Document],
+        hop_decay: float = 0.45,
+        max_df_ratio: float = 0.25,
+        sim_threshold: float = 0.72,
+    ) -> None:
+        super().__init__(docs, hop_decay=hop_decay, max_df_ratio=max_df_ratio)
+        self.sim_threshold = sim_threshold
+        self._embedder = _get_embedder()
+        if self._ent_labels:
+            vecs = np.asarray(list(self._embedder.embed(self._ent_labels)), dtype=np.float32)
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            self._ent_embs = vecs / np.maximum(norms, 1e-12)
+        else:
+            self._ent_embs = None
+
+    def _extract_query_entities(self, query: str) -> list[tuple[str, float]]:
+        nlp = _get_nlp()
+        sp_doc = nlp(query)
+        candidates: list[str] = []
+        for ent in sp_doc.ents:
+            norm = re.sub(r"\s+", " ", ent.text.strip().lower())
+            if len(norm) >= 2:
+                candidates.append(norm)
+        for tok in sp_doc:
+            if tok.pos_ in ("PROPN", "NOUN") and not tok.is_stop and len(tok.lemma_) >= 3:
+                candidates.append(tok.lemma_.lower())
+        for code in _CODE_RE.findall(query):
+            candidates.append(code.lower())
+        candidates = list(dict.fromkeys(candidates))
+
+        matched: dict[str, float] = {}
+        unmatched: list[str] = []
+        for cand in candidates:
+            if cand in self._entity_idf:
+                matched[cand] = 1.0
+            else:
+                unmatched.append(cand)
+
+        if unmatched and self._ent_embs is not None:
+            q_vecs = np.asarray(list(self._embedder.embed(unmatched)), dtype=np.float32)
+            q_vecs = q_vecs / np.maximum(np.linalg.norm(q_vecs, axis=1, keepdims=True), 1e-12)
+            sims = q_vecs @ self._ent_embs.T
+            for row in sims:
+                top_idx = np.argsort(-row)[:2]
+                for idx in top_idx:
+                    score = float(row[idx])
+                    if score >= self.sim_threshold:
+                        label = self._ent_labels[int(idx)]
+                        matched[label] = max(matched.get(label, 0.0), score)
+        return sorted(matched.items(), key=lambda x: -x[1])
+
+
+class GraphSemanticHybridRetriever:
+    """RRF fusion of SectionBm25Retriever and GraphSemanticRetriever."""
+
+    name = "graph_semantic_hybrid"
+
+    def __init__(self, docs: list[Document], rrf_k: int = 60) -> None:
+        self.bm25 = SectionBm25Retriever(docs)
+        self.graph_ret = GraphSemanticRetriever(docs)
+        self.chunks = self.bm25.chunks
+        self.rrf_k = rrf_k
+        self._chunk_map = {c.chunk_id: c for c in self.chunks}
+
+    def retrieve_with_trace(self, query: str, top_k: int = 5) -> tuple[list[RetrievedChunk], GraphTrace]:
+        bm25_hits = self.bm25.retrieve(query, top_k=max(10, top_k * 3))
+        graph_hits, trace = self.graph_ret.retrieve_with_trace(query, top_k=max(10, top_k * 3))
+
+        rrf: dict[str, float] = defaultdict(float)
+        for rank, h in enumerate(bm25_hits, start=1):
+            rrf[h.chunk.chunk_id] += 1.0 / (self.rrf_k + rank)
+        for rank, h in enumerate(graph_hits, start=1):
+            rrf[h.chunk.chunk_id] += 1.0 / (self.rrf_k + rank)
+
+        ranked = sorted(rrf.items(), key=lambda x: -x[1])[:top_k]
+        results = [
+            RetrievedChunk(chunk=self._chunk_map[cid], score=float(sc), rank=r + 1)
+            for r, (cid, sc) in enumerate(ranked)
+        ]
+        return results, trace
+
+    def retrieve(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
+        results, _ = self.retrieve_with_trace(query, top_k=top_k)
+        return results
+
+
 class GraphHybridRetriever:
     """RRF fusion of SectionBm25Retriever and GraphSpacyRetriever."""
 
@@ -185,6 +298,117 @@ class GraphHybridRetriever:
     def __init__(self, docs: list[Document], rrf_k: int = 60) -> None:
         self.bm25 = SectionBm25Retriever(docs)
         self.graph_ret = GraphSpacyRetriever(docs)
+        self.chunks = self.bm25.chunks
+        self.rrf_k = rrf_k
+        self._chunk_map = {c.chunk_id: c for c in self.chunks}
+
+    def retrieve_with_trace(self, query: str, top_k: int = 5) -> tuple[list[RetrievedChunk], GraphTrace]:
+        bm25_hits = self.bm25.retrieve(query, top_k=max(10, top_k * 3))
+        graph_hits, trace = self.graph_ret.retrieve_with_trace(query, top_k=max(10, top_k * 3))
+
+        rrf: dict[str, float] = defaultdict(float)
+        for rank, h in enumerate(bm25_hits, start=1):
+            rrf[h.chunk.chunk_id] += 1.0 / (self.rrf_k + rank)
+        for rank, h in enumerate(graph_hits, start=1):
+            rrf[h.chunk.chunk_id] += 1.0 / (self.rrf_k + rank)
+
+        ranked = sorted(rrf.items(), key=lambda x: -x[1])[:top_k]
+        results = [
+            RetrievedChunk(chunk=self._chunk_map[cid], score=float(sc), rank=r + 1)
+            for r, (cid, sc) in enumerate(ranked)
+        ]
+        return results, trace
+
+    def retrieve(self, query: str, top_k: int = 5) -> list[RetrievedChunk]:
+        results, _ = self.retrieve_with_trace(query, top_k=top_k)
+        return results
+
+
+_EMBEDDER = None
+
+
+def _get_embedder(model_name: str = "BAAI/bge-small-en-v1.5"):
+    global _EMBEDDER
+    if _EMBEDDER is None:
+        from fastembed import TextEmbedding
+
+        cache_dir = os.getenv("FASTEMBED_CACHE_PATH", ".fastembed_cache")
+        local_only = Path(cache_dir).exists()
+        _EMBEDDER = TextEmbedding(
+            model_name=model_name,
+            cache_dir=cache_dir,
+            local_files_only=local_only,
+        )
+    return _EMBEDDER
+
+
+class GraphSemanticRetriever(GraphSpacyRetriever):
+    """spaCy entity graph with fastembed (BAAI/bge-small-en-v1.5) semantic entity linking."""
+
+    name = "graph_semantic"
+
+    def __init__(
+        self,
+        docs: list[Document],
+        hop_decay: float = 0.45,
+        max_df_ratio: float = 0.25,
+        sim_threshold: float = 0.72,
+    ) -> None:
+        super().__init__(docs, hop_decay=hop_decay, max_df_ratio=max_df_ratio)
+        self.sim_threshold = sim_threshold
+        self._embedder = _get_embedder()
+        if self._ent_labels:
+            vecs = np.asarray(list(self._embedder.embed(self._ent_labels)), dtype=np.float32)
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            self._ent_embs = vecs / np.maximum(norms, 1e-12)
+        else:
+            self._ent_embs = None
+
+    def _extract_query_entities(self, query: str) -> list[tuple[str, float]]:
+        nlp = _get_nlp()
+        sp_doc = nlp(query)
+        candidates: list[str] = []
+        for ent in sp_doc.ents:
+            norm = re.sub(r"\s+", " ", ent.text.strip().lower())
+            if len(norm) >= 2:
+                candidates.append(norm)
+        for tok in sp_doc:
+            if tok.pos_ in ("PROPN", "NOUN") and not tok.is_stop and len(tok.lemma_) >= 3:
+                candidates.append(tok.lemma_.lower())
+        for code in _CODE_RE.findall(query):
+            candidates.append(code.lower())
+        candidates = list(dict.fromkeys(candidates))
+
+        matched: dict[str, float] = {}
+        unmatched: list[str] = []
+        for cand in candidates:
+            if cand in self._entity_idf:
+                matched[cand] = 1.0
+            else:
+                unmatched.append(cand)
+
+        if unmatched and self._ent_embs is not None:
+            q_vecs = np.asarray(list(self._embedder.embed(unmatched)), dtype=np.float32)
+            q_vecs = q_vecs / np.maximum(np.linalg.norm(q_vecs, axis=1, keepdims=True), 1e-12)
+            sims = q_vecs @ self._ent_embs.T
+            for row in sims:
+                top_idx = np.argsort(-row)[:2]
+                for idx in top_idx:
+                    score = float(row[idx])
+                    if score >= self.sim_threshold:
+                        label = self._ent_labels[int(idx)]
+                        matched[label] = max(matched.get(label, 0.0), score)
+        return sorted(matched.items(), key=lambda x: -x[1])
+
+
+class GraphSemanticHybridRetriever:
+    """RRF fusion of SectionBm25Retriever and GraphSemanticRetriever."""
+
+    name = "graph_semantic_hybrid"
+
+    def __init__(self, docs: list[Document], rrf_k: int = 60) -> None:
+        self.bm25 = SectionBm25Retriever(docs)
+        self.graph_ret = GraphSemanticRetriever(docs)
         self.chunks = self.bm25.chunks
         self.rrf_k = rrf_k
         self._chunk_map = {c.chunk_id: c for c in self.chunks}

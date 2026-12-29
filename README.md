@@ -52,7 +52,7 @@ uv run python -m unittest discover -s tests
 ```bash
 # Prepare deterministic 60-query MuSiQue subset (cached in HF_HOME)
 uv run rag-eval prepare-musique --limit 60 --seed 42
-uv run rag-eval --corpus corpus/musique_docs --eval-set eval/musique_eval_set.jsonl benchmark
+uv run rag-eval --corpus corpus/musique_docs --eval-set eval/musique_eval_set.jsonl benchmark --semantic
 
 # Launch visual retrieval & spaCy 2-hop graph trace UI
 uv run rag-eval ui

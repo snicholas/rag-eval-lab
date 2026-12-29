@@ -9,3 +9,4 @@ reports/
 !.env.example
 corpus/musique_docs/
 eval/musique_eval_set.jsonl
+.fastembed_cache/

@@ -17,7 +17,12 @@ from rich.table import Table
 
 from rag_eval.chunking import load_corpus
 from rag_eval.generator import generate_answer
-from rag_eval.graph_retriever import GraphHybridRetriever, GraphSpacyRetriever
+from rag_eval.graph_retriever import (
+    GraphHybridRetriever,
+    GraphSemanticHybridRetriever,
+    GraphSemanticRetriever,
+    GraphSpacyRetriever,
+)
 from rag_eval.metrics import (
     citation_supported,
     fact_coverage,
@@ -65,18 +70,21 @@ def _load_eval_set(path: Path) -> tuple[list[EvalCase], str]:
     return cases, digest
 
 
-def _build_retrievers(docs):
-    return [
+def _build_retrievers(docs, with_semantic: bool = False):
+    retrievers = [
         NaiveFixedTfidfRetriever(docs),
         SectionBm25Retriever(docs),
         SectionHybridRrfRetriever(docs),
         GraphSpacyRetriever(docs),
         GraphHybridRetriever(docs),
     ]
+    if with_semantic:
+        retrievers.extend([GraphSemanticRetriever(docs), GraphSemanticHybridRetriever(docs)])
+    return retrievers
 
 
 def _run_benchmark(
-    root: Path, corpus_rel: Path, eval_rel: Path, out_prefix: str = "latest"
+    root: Path, corpus_rel: Path, eval_rel: Path, out_prefix: str = "latest", with_semantic: bool = False
 ) -> int:
     docs = load_corpus(root / corpus_rel)
     all_cases, eval_sha = _load_eval_set(root / eval_rel)
@@ -84,7 +92,7 @@ def _run_benchmark(
     if not cases:
         console.print("[red]No answerable cases found in eval set[/red]")
         return 2
-    retrievers = _build_retrievers(docs)
+    retrievers = _build_retrievers(docs, with_semantic=with_semantic)
 
     summary_rows: list[dict] = []
     category_rows: dict[str, dict[str, dict]] = defaultdict(dict)
@@ -222,7 +230,8 @@ def _run_generate(
     cases, _ = _load_eval_set(root / eval_rel)
     if limit is not None and limit > 0:
         cases = cases[:limit]
-    retrievers = {r.name: r for r in _build_retrievers(docs)}
+    need_semantic = strategy in ("graph_semantic", "graph_semantic_hybrid")
+    retrievers = {r.name: r for r in _build_retrievers(docs, with_semantic=need_semantic)}
     if strategy not in retrievers:
         console.print(f"[red]Unknown strategy:[/red] {strategy}")
         return 2
@@ -328,6 +337,7 @@ def main() -> None:
 
     bench = sub.add_parser("benchmark", help="Run Stage 1 retrieval benchmark")
     bench.add_argument("--out", default="latest", help="Output report name prefix")
+    bench.add_argument("--semantic", action="store_true", help="Include fastembed semantic graph strategies")
 
     sub.add_parser("budget-sweep", help="Compare fact coverage across equal character budgets")
 
@@ -351,7 +361,7 @@ def main() -> None:
     args = parser.parse_args()
     try:
         if args.cmd == "benchmark":
-            sys.exit(_run_benchmark(args.root, args.corpus, args.eval_set, out_prefix=args.out))
+            sys.exit(_run_benchmark(args.root, args.corpus, args.eval_set, out_prefix=args.out, with_semantic=args.semantic))
         if args.cmd == "budget-sweep":
             sys.exit(_run_budget_sweep(args.root, args.corpus, args.eval_set))
         if args.cmd == "generate":
