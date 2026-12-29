@@ -8,14 +8,20 @@ Built to demonstrate why production RAG evaluation must **separate retrieval fro
 
 ```bash
 uv sync
+uv pip install --python .venv/bin/python \
+  https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl
 uv run rag-eval benchmark --out baseline
 uv run rag-eval budget-sweep
 ```
 
-This runs the deterministic **Stage 1 Retrieval Benchmark** across three strategies:
+This runs the deterministic **Stage 1 Retrieval Benchmark** across five strategies (or seven with `--semantic`):
 - `naive_fixed_tfidf` — Fixed-size 220-char chunking + word-level sparse TF-IDF cosine similarity
 - `section_bm25` — Heading-aware Markdown chunking + BM25
 - `section_hybrid_rrf` — Heading-aware chunking + Reciprocal Rank Fusion (BM25 + char n-gram TF-IDF)
+- `graph_spacy` — `spaCy` entity/noun graph + 2-hop IDF propagation (lexical/char n-gram entity linking)
+- `graph_hybrid` — RRF fusion of `section_bm25` and `graph_spacy`
+- `graph_semantic` (`--semantic`) — `spaCy` entity graph + `fastembed` (`BAAI/bge-small-en-v1.5`) semantic node linking
+- `graph_semantic_hybrid` (`--semantic`) — RRF fusion of `section_bm25` and `graph_semantic`
 
 ## Stage 2: Generation & Grounding Audit
 

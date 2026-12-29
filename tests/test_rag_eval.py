@@ -160,6 +160,7 @@ class RagEvalTests(unittest.TestCase):
         doc_ids = [h.chunk.doc_id for h in hits]
         self.assertIn("DOC-B", doc_ids)
         self.assertTrue(trace.bridge_entities)
+        self.assertTrue(any(src.startswith("bridge:") for src, _, _ in trace.edges))
 
         hybrid_ret = GraphHybridRetriever(docs)
         h_ids = [h.chunk.doc_id for h in hybrid_ret.retrieve("What encryption keys does Project Atlas require?", top_k=2)]

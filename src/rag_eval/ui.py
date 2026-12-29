@@ -8,7 +8,12 @@ import streamlit as st
 
 from rag_eval.chunking import load_corpus
 from rag_eval.generator import generate_answer
-from rag_eval.graph_retriever import GraphHybridRetriever, GraphSpacyRetriever
+from rag_eval.graph_retriever import (
+    GraphHybridRetriever,
+    GraphSemanticHybridRetriever,
+    GraphSemanticRetriever,
+    GraphSpacyRetriever,
+)
 from rag_eval.metrics import fact_coverage
 from rag_eval.retrievers import SectionBm25Retriever, SectionHybridRrfRetriever
 
@@ -30,11 +35,12 @@ with st.sidebar:
     dataset_name = st.selectbox("Corpus & Eval Set", list(datasets_available.keys()))
     corpus_path, eval_path = datasets_available[dataset_name]
     top_k = st.slider("Top-K chunks", min_value=1, max_value=5, value=3)
+    use_semantic = st.checkbox("Include fastembed semantic graph", value=(ROOT / ".fastembed_cache").exists())
     use_live = st.checkbox("Use --live LLM (requires env vars)", value=False)
 
 
 @st.cache_resource(show_spinner="Indexing corpus & building spaCy entity graph...")
-def _load_pipeline(c_path: str, e_path: str):
+def _load_pipeline(c_path: str, e_path: str, with_semantic: bool):
     docs = load_corpus(Path(c_path))
     cases = [
         json.loads(line)
@@ -42,13 +48,16 @@ def _load_pipeline(c_path: str, e_path: str):
         if line.strip()
     ]
     bm25 = SectionBm25Retriever(docs)
-    hybrid = SectionHybridRrfRetriever(docs)
     graph = GraphSpacyRetriever(docs)
     graph_hybrid = GraphHybridRetriever(docs)
-    return docs, cases, bm25, hybrid, graph, graph_hybrid
+    sem_graph = GraphSemanticRetriever(docs) if with_semantic else None
+    sem_hybrid = GraphSemanticHybridRetriever(docs) if with_semantic else None
+    return docs, cases, bm25, graph, graph_hybrid, sem_graph, sem_hybrid
 
 
-docs, cases, bm25, hybrid, graph_ret, graph_hybrid = _load_pipeline(str(corpus_path), str(eval_path))
+docs, cases, bm25, graph_ret, graph_hybrid, sem_graph, sem_hybrid = _load_pipeline(
+    str(corpus_path), str(eval_path), use_semantic
+)
 st.caption(f"Loaded {len(docs)} documents · {len(bm25.chunks)} chunks · {graph_ret.graph.number_of_nodes()} graph nodes")
 
 mode = st.radio("Query source", ["Select from eval set", "Custom question"], horizontal=True)
@@ -71,6 +80,16 @@ if query.strip():
     bm25_hits = bm25.retrieve(query, top_k=top_k)
     graph_hits, trace = graph_ret.retrieve_with_trace(query, top_k=top_k)
     gh_hits, _ = graph_hybrid.retrieve_with_trace(query, top_k=top_k)
+    panels = [
+        ("section_bm25", bm25_hits),
+        ("graph_spacy", graph_hits),
+        ("graph_hybrid", gh_hits),
+    ]
+    if sem_graph is not None and sem_hybrid is not None:
+        sg_hits, sg_trace = sem_graph.retrieve_with_trace(query, top_k=top_k)
+        sgh_hits, _ = sem_hybrid.retrieve_with_trace(query, top_k=top_k)
+        panels.extend([("graph_semantic", sg_hits), ("graph_semantic_hybrid", sgh_hits)])
+        trace = sg_trace
 
     st.subheader("Graph Traversal Trace (spaCy 2-Hop)")
     c1, c2 = st.columns(2)
@@ -79,7 +98,7 @@ if query.strip():
 
     if trace.edges:
         dot_lines = ["digraph G {", '  rankdir=LR;', '  node [shape=box, style="rounded,filled", fillcolor="#f8fafc"];']
-        for src, dst, w in trace.edges[:18]:
+        for src, dst, w in trace.edges[:24]:
             s_lbl = src.replace('"', "'")
             d_lbl = dst.replace('"', "'")
             color = "#2563eb" if src.startswith("ent:") else "#7c3aed"
@@ -87,12 +106,7 @@ if query.strip():
         dot_lines.append("}")
         st.graphviz_chart("\n".join(dot_lines))
 
-    cols = st.columns(3)
-    panels = [
-        ("section_bm25", bm25_hits),
-        ("graph_spacy", graph_hits),
-        ("graph_hybrid", gh_hits),
-    ]
+    cols = st.columns(len(panels))
     for col, (title, hits) in zip(cols, panels):
         with col:
             joined = "\n".join(h.chunk.text for h in hits)

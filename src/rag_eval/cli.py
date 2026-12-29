@@ -70,17 +70,28 @@ def _load_eval_set(path: Path) -> tuple[list[EvalCase], str]:
     return cases, digest
 
 
+_STRATEGY_FACTORIES = {
+    "naive_fixed_tfidf": NaiveFixedTfidfRetriever,
+    "section_bm25": SectionBm25Retriever,
+    "section_hybrid_rrf": SectionHybridRrfRetriever,
+    "graph_spacy": GraphSpacyRetriever,
+    "graph_hybrid": GraphHybridRetriever,
+    "graph_semantic": GraphSemanticRetriever,
+    "graph_semantic_hybrid": GraphSemanticHybridRetriever,
+}
+
+
 def _build_retrievers(docs, with_semantic: bool = False):
-    retrievers = [
-        NaiveFixedTfidfRetriever(docs),
-        SectionBm25Retriever(docs),
-        SectionHybridRrfRetriever(docs),
-        GraphSpacyRetriever(docs),
-        GraphHybridRetriever(docs),
+    names = [
+        "naive_fixed_tfidf",
+        "section_bm25",
+        "section_hybrid_rrf",
+        "graph_spacy",
+        "graph_hybrid",
     ]
     if with_semantic:
-        retrievers.extend([GraphSemanticRetriever(docs), GraphSemanticHybridRetriever(docs)])
-    return retrievers
+        names.extend(["graph_semantic", "graph_semantic_hybrid"])
+    return [_STRATEGY_FACTORIES[n](docs) for n in names]
 
 
 def _run_benchmark(
@@ -225,17 +236,15 @@ def _run_budget_sweep(root: Path, corpus_rel: Path, eval_rel: Path) -> int:
 def _run_generate(
     root: Path, corpus_rel: Path, eval_rel: Path, strategy: str, live: bool, limit: int | None = None
 ) -> int:
+    if strategy not in _STRATEGY_FACTORIES:
+        console.print(f"[red]Unknown strategy:[/red] {strategy}")
+        return 2
     docs = load_corpus(root / corpus_rel)
     known_doc_ids = {d.doc_id for d in docs}
     cases, _ = _load_eval_set(root / eval_rel)
     if limit is not None and limit > 0:
         cases = cases[:limit]
-    need_semantic = strategy in ("graph_semantic", "graph_semantic_hybrid")
-    retrievers = {r.name: r for r in _build_retrievers(docs, with_semantic=need_semantic)}
-    if strategy not in retrievers:
-        console.print(f"[red]Unknown strategy:[/red] {strategy}")
-        return 2
-    retriever = retrievers[strategy]
+    retriever = _STRATEGY_FACTORIES[strategy](docs)
 
     answerable_facts, answerable_cites, answerable_jaccard, answerable_rouge = [], [], [], []
     false_abstentions = 0
