@@ -4,6 +4,8 @@ from pathlib import Path
 import tempfile
 import unittest
 
+import spacy.util
+
 from rag_eval.chunking import Document, section_aware_chunks
 from rag_eval.cli import SCHEMA_VERSION, _run_diff
 from rag_eval.generator import generate_answer
@@ -142,6 +144,7 @@ class RagEvalTests(unittest.TestCase):
             self.assertEqual(_run_diff(p / "nometa.json", p / "nometa.json"), 1)
 
 
+    @unittest.skipUnless(spacy.util.is_package("en_core_web_sm"), "en_core_web_sm not installed")
     def test_graph_spacy_two_hop_bridge_retrieval(self) -> None:
         docs = [
             Document(
