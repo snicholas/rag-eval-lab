@@ -194,6 +194,44 @@ class RagEvalTests(unittest.TestCase):
         clean = "Non-EU subprocessors are disallowed. [SOP-08]"
         self.assertFalse(has_cross_doc_splice(clean, retrieved))
 
+    def test_scope_matched_cooccurrence_at_600_chars(self) -> None:
+        from rag_eval.chunking import load_corpus
+        from rag_eval.cli import _load_eval_set
+        from rag_eval.metrics import fact_coverage
+        from rag_eval.retrievers import NaiveFixedTfidfRetriever, SectionBm25Retriever
+
+        root = Path(__file__).resolve().parents[1]
+        docs = load_corpus(root / "corpus" / "docs")
+        cases, _ = _load_eval_set(root / "eval" / "eval_set.jsonl")
+        answerable = [c for c in cases if c.answerable]
+
+        def _passes_600(ret) -> int:
+            ok_count = 0
+            for c in answerable:
+                rem = 600
+                kept: list[tuple[str, str]] = []
+                for h in ret.retrieve(c.question, top_k=5):
+                    if rem <= 0:
+                        break
+                    snip = h.chunk.text[:rem]
+                    kept.append((h.chunk.doc_id, snip))
+                    rem -= len(snip) + 1
+                if c.evidence_scope == "single_section":
+                    ok = any(fact_coverage(s, c.expected_facts) == 1.0 for _, s in kept)
+                else:
+                    by_doc: dict[str, list[str]] = {}
+                    for doc_id, s in kept:
+                        by_doc.setdefault(doc_id, []).append(s)
+                    ok = any(
+                        fact_coverage("\n".join(parts), c.expected_facts) == 1.0
+                        for parts in by_doc.values()
+                    )
+                ok_count += int(ok)
+            return ok_count
+
+        self.assertEqual(_passes_600(SectionBm25Retriever(docs)), 14)
+        self.assertEqual(_passes_600(NaiveFixedTfidfRetriever(docs)), 7)
+
 
 if __name__ == "__main__":
     unittest.main()

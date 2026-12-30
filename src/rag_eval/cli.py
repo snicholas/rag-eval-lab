@@ -53,6 +53,7 @@ class EvalCase:
     gold_reference: str
     answerable: bool
     critical: bool = False
+    evidence_scope: str = "single_section"
 
 
 def _load_eval_set(path: Path) -> tuple[list[EvalCase], str]:
