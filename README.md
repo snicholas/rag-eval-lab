@@ -1,8 +1,19 @@
 # rag-eval-lab
 
-A lightweight, reproducible two-stage RAG evaluation harness for regulated domains (synthetic clinical/SOP/compliance policies).
+A lightweight, reproducible two-stage RAG evaluation harness for regulated domains (synthetic clinical/SOP/compliance policies + MuSiQue multi-hop subset).
 
-Built to demonstrate why production RAG evaluation must **separate retrieval from generation**, test **clause/fact survival beyond document-level recall**, include **out-of-scope abstention controls**, and enforce **regression gates** across releases.
+> **Companion Articles:**
+> - [When 100% Retrieval Recall Still Produces a False Policy](https://www.nicholas-spadaro.it/writings/evaluating-rag-in-production) ([Medium](https://snicholas.medium.com/when-100-retrieval-recall-still-produces-a-false-policy-2e13026f5459))
+> - [Why Our GraphRAG Prototype Lost to Plain BM25 on a 30B Model](https://www.nicholas-spadaro.it/writings/testing-spacy-graph-retrieval)
+
+Built to demonstrate why production RAG evaluation must **separate retrieval from generation**, test **clause/fact survival beyond document-level recall** (including `evidence_scope` co-occurrence), include **out-of-scope abstention controls**, and enforce **regression gates** across releases.
+
+## Key Results (SOP Corpus, `n=14` Answerable Queries)
+
+| Strategy | Recall@1 | Fact@1 | Fact@3 | Scope-Matched @600 chars |
+|---|---:|---:|---:|---:|
+| `naive_fixed_tfidf` | 1.000 | 0.524 | 0.869 | 7/14 (0.500) |
+| `section_bm25` | 1.000 | **0.833** | **1.000** | **14/14 (1.000)** |
 
 ## Quickstart
 
@@ -63,3 +74,7 @@ uv run rag-eval --corpus corpus/musique_docs --eval-set eval/musique_eval_set.js
 # Launch visual retrieval & spaCy 2-hop graph trace UI
 uv run rag-eval ui
 ```
+
+---
+
+*Author: Nicholas Spadaro · [nicholas-spadaro.it](https://www.nicholas-spadaro.it) · [Contra](https://contra.com/snicholas/work?r=snicholas) · [Malt](https://www.malt.com/profile/nicholasspadaro)*
