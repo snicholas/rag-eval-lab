@@ -58,6 +58,8 @@ uv run rag-eval benchmark --out candidate
 uv run rag-eval diff reports/baseline.json reports/candidate.json
 ```
 
+`rag-eval diff` hashes the raw bytes of the eval file (`eval_set_sha256`) and refuses to compare reports from different query sets or edited gold labels. `.gitattributes` pins `eol=lf` on `*.jsonl` and `*.md` so Windows `autocrlf` checkouts do not trigger false fingerprint mismatches (thanks to the [dev.to discussion](https://dev.to/nicholas_spadaro_27f82a9f/when-100-retrieval-recall-still-produces-a-false-policy-4mcp) for surfacing this edge case).
+
 ## Unit Tests
 
 ```bash
